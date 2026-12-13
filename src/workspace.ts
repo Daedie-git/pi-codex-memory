@@ -6,7 +6,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { WORKSPACE_DIFF } from "./config.ts";
 import { ensureLayout } from "./storage.ts";
-import { assertTrustedPath, atomicWrite } from "../safety.js";
+import { assertTrustedPath, atomicWrite, readBounded } from "../safety.js";
 
 export type Change = { status: "added" | "modified" | "deleted" | "renamed" | "typechange" | "unknown"; path: string };
 export type BaselineDiff = { changes: Change[]; unifiedDiff: string; diffTruncated?: boolean };
@@ -61,8 +61,11 @@ function validateRepository(root: string, gitDir = path.join(root, '.git')) {
   }
 }
 
-function initBaseline(root: string, summaryDraft?: string) {
-  const current = path.join(root, '.git'), next = path.join(root, '.git-next'), previous = path.join(root, '.git-previous');
+type SummaryDraft = { dir: string; original?: Buffer };
+
+function initBaseline(root: string, draft?: SummaryDraft): (() => void) | undefined {
+  const current = path.join(root, '.git'), next = path.join(root, '.git-next');
+  const previous = path.join(draft?.dir ?? root, '.git-previous');
   if (fs.existsSync(current)) validateRepository(root);
   // .git-next is always a throwaway; .git-previous is only needed when .git itself is missing.
   if (fs.existsSync(next)) fs.rmSync(next, { recursive: true });
@@ -76,18 +79,39 @@ function initBaseline(root: string, summaryDraft?: string) {
     // A note added while the V2 worker ran must remain new in the next diff.
     // Stage the worker's snapshot of extensions and the validated summary, not
     // their live counterparts. Nothing is published while Git can still fail.
-    const inputs = summaryDraft ? [...paths, ':(exclude)extensions', ':(exclude)memory_summary.md'] : paths;
+    const inputs = draft ? [...paths, ':(exclude)extensions', ':(exclude)memory_summary.md'] : paths;
     git(root, ['add', '-f', '-A', '--', ...inputs], { gitDir: next });
-    if (summaryDraft) {
+    if (draft) {
       const files = ['memory_summary.md'];
-      if (fs.existsSync(path.join(summaryDraft, 'extensions'))) files.push('extensions');
-      git(summaryDraft, ['add', '-f', '--', ...files], { gitDir: next });
+      if (fs.existsSync(path.join(draft.dir, 'extensions'))) files.push('extensions');
+      git(draft.dir, ['add', '-f', '--', ...files], { gitDir: next });
     }
     git(root, ['commit', '-q', '--allow-empty', '-m', 'memory baseline'], { gitDir: next });
+    const live = path.join(root, 'memory_summary.md');
+    if (draft) {
+      const unchanged = draft.original ? draft.original.equals(readBounded(live)) : !fs.existsSync(live);
+      if (!unchanged) throw new Error('memory summary changed during consolidation');
+    }
     if (fs.existsSync(current)) { fs.renameSync(current, previous); moved = true; }
     try { fs.renameSync(next, current); }
     catch (e) { if (moved) fs.renameSync(previous, current); throw e; }
-    if (moved) fs.rmSync(previous, { recursive: true });
+    if (!draft) {
+      if (moved) fs.rmSync(previous, { recursive: true });
+      return undefined;
+    }
+    const restoreBaseline = () => {
+      fs.renameSync(current, path.join(draft.dir, '.git-rejected'));
+      if (moved) fs.renameSync(previous, current);
+    };
+    try { fs.renameSync(path.join(draft.dir, 'memory_summary.md'), live); }
+    catch (e) { restoreBaseline(); throw e; }
+    // Keep the old index in the private directory until SQLite commits.
+    return () => {
+      try {
+        if (draft.original) atomicWrite(live, draft.original);
+        else fs.unlinkSync(live);
+      } finally { restoreBaseline(); }
+    };
   } finally { if (fs.existsSync(next)) fs.rmSync(next, { recursive: true }); }
 }
 
@@ -150,11 +174,14 @@ export function writeWorkspaceDiff(root: string, diff: BaselineDiff) {
 /** V2 has a single output. Give its worker a private view of the inputs and
  * prior summary, never a writable path to the published one. The reserved
  * directory is invisible to the Git baseline and the retrieval tools. */
-export function createSummaryDraft(root: string): string {
+export function createSummaryDraft(root: string): SummaryDraft {
   assertTrustedPath(root);
   const draft = fs.mkdtempSync(path.join(root, '.memory-draft-'));
   try {
-    for (const name of ['extensions', 'rollout_summaries', 'memory_summary.md']) {
+    const summary = path.join(root, 'memory_summary.md');
+    const original = fs.existsSync(summary) ? readBounded(summary) : undefined;
+    if (original) atomicWrite(path.join(draft, 'memory_summary.md'), original);
+    for (const name of ['extensions', 'rollout_summaries']) {
       const source = path.join(root, name);
       if (!fs.existsSync(source)) continue;
       fs.cpSync(source, path.join(draft, name), {
@@ -166,13 +193,12 @@ export function createSummaryDraft(root: string): string {
         },
       });
     }
-    return draft;
+    return { dir: draft, original };
   } catch (e) { fs.rmSync(draft, {recursive: true, force: true}); throw e; }
 }
 
 /** reset_git_repository: remove the diff artifact, then re-create the repo with one commit. */
-export function resetMemoryWorkspaceBaseline(root: string, summaryDraft?: string) {
+export function resetMemoryWorkspaceBaseline(root: string, draft?: SummaryDraft) {
   removeWorkspaceDiff(root);
-  initBaseline(root, summaryDraft);
-  if (summaryDraft) fs.renameSync(path.join(summaryDraft, 'memory_summary.md'), path.join(root, 'memory_summary.md'));
+  return initBaseline(root, draft);
 }

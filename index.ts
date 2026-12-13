@@ -173,7 +173,10 @@ export function installMemories(pi: ExtensionAPI, checkQuota?: QuotaCheck) {
 
   pi.on("before_agent_start", async (event, ctx) => {
     if (!cfg.enabled || !cfg.use_memories) return;
-    const ins = buildDeveloperInstructions(MEMORY_ROOT, activeVersion);
+    // A validated file can still be rolled back if SQLite rejects COMMIT.
+    // Take the same short writer lock as publication, not a WAL read snapshot.
+    const read = () => buildDeveloperInstructions(MEMORY_ROOT, activeVersion);
+    const ins = activeVersion === 'v2' ? openStore().withMutation(read) : read();
     if (!ins) return;
     return { systemPrompt: event.systemPrompt + "\n\n" + ins };
   });

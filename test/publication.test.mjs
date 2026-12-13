@@ -4,11 +4,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
+import { syncBuiltinESMExports } from 'node:module';
 import { DEFAULTS } from '../src/config.ts';
 import { MemoryStore } from '../src/store.ts';
 import { run } from '../src/phase2.ts';
 import { buildDeveloperInstructions } from '../src/read-path.ts';
-import { memoryWorkspaceDiff } from '../src/workspace.ts';
+import { memoryWorkspaceDiff, prepareMemoryWorkspace } from '../src/workspace.ts';
 import { listMemories, searchMemories } from '../src/memory-backend.ts';
 
 const cfg = { ...DEFAULTS, version: 'v2' };
@@ -100,8 +101,51 @@ test('a concurrent note is not marked consolidated by the earlier snapshot', asy
   assert.deepEqual(memoryWorkspaceDiff(root).changes, [{status:'added',path:'extensions/ad_hoc/notes/second.md'}]);
 });
 
+test('concurrent user edits win even when the worker leaves its snapshot unchanged', async t => {
+  const {root, file, consolidate} = fixture(t);
+  const result = await consolidate([{name:'read', arguments:{path:'memory_summary.md'}}], {
+    onProgress: () => fs.writeFileSync(file, replacement),
+  });
+  assert.match(result, /changed during consolidation/);
+  assert.equal(fs.readFileSync(file, 'utf8'), replacement);
+  assert.deepEqual(memoryWorkspaceDiff(root).changes, [{status:'modified', path:'memory_summary.md'}]);
+});
+
+for (const failure of ['summary rename', 'deferred commit']) {
+  test(`${failure} failure restores the live summary and pending diff`, async t => {
+    const {root, file, store, db, recall, consolidate} = fixture(t);
+    prepareMemoryWorkspace(root);
+    fs.mkdirSync(path.join(root, 'extensions'));
+    fs.writeFileSync(path.join(root, 'extensions', 'pending.md'), 'new evidence');
+    const before = memoryWorkspaceDiff(root).changes;
+    assert.equal(before.length, 1);
+    if (failure === 'deferred commit') {
+      const sql = new DatabaseSync(db);
+      try {
+        sql.exec(`CREATE TABLE reject(id REFERENCES threads(id) DEFERRABLE INITIALLY DEFERRED);
+          CREATE TRIGGER reject_done AFTER UPDATE OF status ON jobs WHEN NEW.status='done'
+          BEGIN INSERT INTO reject VALUES ('missing'); END;`);
+      } finally { sql.close(); }
+    } else {
+      const rename = fs.renameSync;
+      const fault = t.mock.method(fs, 'renameSync', (from, to) => {
+        if (to === file && path.basename(from) === 'memory_summary.md') throw new Error('simulated publish failure');
+        return rename(from, to);
+      });
+      syncBuiltinESMExports();
+      t.after(() => { fault.mock.restore(); syncBuiltinESMExports(); });
+    }
+    const result = await consolidate([write(replacement)]);
+    assert.match(result, failure === 'summary rename' ? /simulated publish failure/ : /FOREIGN KEY/);
+    assert.equal(store.phase2Status().status, 'error');
+    assert.equal(fs.readFileSync(file, 'utf8'), good);
+    assert.match(recall(), /Last approved summary/);
+    assert.deepEqual(memoryWorkspaceDiff(root).changes, before);
+  });
+}
+
 for (const failure of ['model', 'abort', 'lost ownership', 'baseline']) {
-  test(`a valid intermediate draft is not published after ${failure} failure`, async t => {
+  test(`no publication after interruption: ${failure}`, async t => {
     const {root, db, file, recall, consolidate} = fixture(t);
     const ac = new AbortController();
     const sql = new DatabaseSync(db);

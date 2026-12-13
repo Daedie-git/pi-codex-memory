@@ -68,7 +68,7 @@ export type Phase2Result = "claimed_failed" | "skipped_running" | "skipped_coold
 
 export async function run(store: MemoryStore, cfg: MemoriesConfig, llm: Llm, root: string, workerId: string, log: Log, opts: { force?: boolean; signal?: AbortSignal; onProgress?: (s: string) => void } = {}): Promise<Phase2Result> {
   if (opts.signal?.aborted) return 'failed_aborted';
-  let ownedToken: string | undefined, draft: string | undefined;
+  let ownedToken: string | undefined, draft: ReturnType<typeof createSummaryDraft> | undefined;
   const report: Log = message => { try { log(redact(message)); } catch {} };
   const fail = (reason: string): Phase2Result => {
     reason = redact(reason); report(`phase2: ${reason}`);
@@ -103,23 +103,27 @@ export async function run(store: MemoryStore, cfg: MemoriesConfig, llm: Llm, roo
   try { guarded(() => { syncRolloutSummaries(root, selected); if (cfg.version !== "v2") rebuildRawMemoriesFile(root, selected); pruneOldExtensionResources(root); }); }
   catch (e) { return fail(`sync_workspace_inputs: ${(e as Error).message}`); }
 
-  // 6. Diff decides whether the agent runs.
-  let diff; try { diff = guarded(() => memoryWorkspaceDiff(root)); } catch (e) { return fail(`workspace_status: ${(e as Error).message}`); }
-  let artifactsValid = true; try { guarded(() => validateConsolidationArtifacts(root, cfg.version)); } catch { artifactsValid = false; }
-  if (!diff.changes.length && artifactsValid && !opts.force) {
-    if (opts.signal?.aborted) return fail('aborted');
-    if (!store.markGlobalPhase2JobSucceeded(token, newWatermark, selected)) return "failed_lost_ownership";
-    return "succeeded_no_workspace_changes";
-  }
-
-  // 7. Persist diff for the agent.
+  // 6+7. Serialize the diff and its snapshot with note writes. Otherwise a
+  // note can enter the new baseline without ever appearing in the diff.
+  let workerRoot: string | undefined;
   try {
-    guarded(() => {
+    workerRoot = guarded(() => {
+      const diff = memoryWorkspaceDiff(root);
+      if (!diff.changes.length && !opts.force) {
+        try { validateConsolidationArtifacts(root, cfg.version); return undefined; }
+        catch { /* Missing or invalid artifacts require a rebuild. */ }
+      }
       if (cfg.version === 'v2') draft = createSummaryDraft(root);
-      writeWorkspaceDiff(draft ?? root, diff);
+      const work = draft?.dir ?? root;
+      writeWorkspaceDiff(work, diff);
+      return work;
     });
-  } catch (e) { return fail(`workspace_diff_file: ${(e as Error).message}`); }
-  const workerRoot = draft ?? root;
+  } catch (e) { return fail(`workspace_status: ${(e as Error).message}`); }
+  if (!workerRoot) {
+    if (opts.signal?.aborted) return fail('aborted');
+    if (!store.markGlobalPhase2JobSucceeded(token, newWatermark, selected)) return 'failed_lost_ownership';
+    return 'succeeded_no_workspace_changes';
+  }
 
   // 8+9. Run agent with heartbeats.
   const hb = setInterval(() => { try { if (!store.heartbeatGlobalPhase2Job(token, STAGE2.JOB_LEASE_SECONDS)) { report("phase2: lost lease during heartbeat"); ac.abort(new Error('lost_ownership')); } } catch (e) { report(`phase2: heartbeat failed: ${String(e)}`); ac.abort(new Error('lost_ownership')); } }, STAGE2.JOB_HEARTBEAT_SECONDS * 1000);
@@ -145,12 +149,12 @@ export async function run(store: MemoryStore, cfg: MemoriesConfig, llm: Llm, roo
   try {
     const published = store.markGlobalPhase2JobSucceeded(token, newWatermark, selected, () => {
       opts.signal?.throwIfAborted();
-      resetMemoryWorkspaceBaseline(root, draft);
+      return resetMemoryWorkspaceBaseline(root, draft);
     });
     return published ? 'succeeded' : 'failed_lost_ownership';
   } catch (e) { return fail(`workspace_commit: ${(e as Error).message}`); }
   } catch (e) { return fail(e instanceof Error ? e.message : String(e)); }
-  finally { if (draft) fs.rmSync(draft, {recursive: true, force: true}); }
+  finally { if (draft) fs.rmSync(draft.dir, {recursive: true, force: true}); }
 }
 
 async function runConsolidationAgent(llm: Llm, model: MemoryModel, cfg: MemoriesConfig, root: string, log: Log, signal: AbortSignal, onProgress: ((s: string) => void) | undefined, guarded: <T>(fn: () => T) => T): Promise<{ completed: boolean; error?: string }> {
