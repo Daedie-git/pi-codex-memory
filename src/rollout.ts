@@ -26,17 +26,39 @@ export function listSessionFiles(): { file: string; mtimeMs: number }[] {
   return out;
 }
 
-/** Read only the header line: cheap enough to run for every session at startup. */
+const MAX_RECORD_BYTES = 1024 * 1024;
+const MAX_HISTORY_BYTES = 8 * MAX_RECORD_BYTES;
+
+// Read from the same descriptor as the history. Grow only for unusual headers so
+// the common case (indexing many files at startup) still takes one small read.
+function readHeader(fd: number): { id: string; cwd: string; parentSession?: string; end: number } {
+  let buf = Buffer.allocUnsafe(8192), used = 0;
+  for (;;) {
+    if (used === buf.length) {
+      const larger = Buffer.allocUnsafe(MAX_RECORD_BYTES + 1);
+      buf.copy(larger);
+      buf = larger;
+    }
+    const n = fs.readSync(fd, buf, used, buf.length - used, used);
+    const lf = buf.subarray(0, used + n).indexOf(10, used);
+    used += n;
+    if (lf < 0 && used > MAX_RECORD_BYTES) break;
+    if (lf < 0 && n) continue;
+    let h;
+    try { h = JSON.parse(buf.toString("utf8", 0, lf < 0 ? used : lf)); }
+    catch { break; }
+    if (h?.type !== "session" || typeof h.id !== "string" || !h.id) break;
+    return { id: h.id, cwd: String(h.cwd ?? ""), parentSession: h.parentSession, end: lf < 0 ? used : lf + 1 };
+  }
+  throw new Error("invalid or oversized session header");
+}
+
 export function readSessionHeader(file: string, mtimeMs: number): SessionMeta | null {
   let fd: number | undefined;
   try {
     fd = fs.openSync(file, "r");
-    const buf = Buffer.alloc(8192);
-    const n = fs.readSync(fd, buf, 0, buf.length, 0);
-    const line = buf.toString("utf8", 0, n).split("\n", 1)[0];
-    const h = JSON.parse(line);
-    if (h?.type !== "session" || typeof h.id !== "string") return null;
-    return { id: h.id, cwd: String(h.cwd ?? ""), file, mtimeMs, parentSession: h.parentSession };
+    const { id, cwd, parentSession } = readHeader(fd);
+    return { id, cwd, file, mtimeMs, parentSession };
   } catch { return null; }
   finally { if (fd !== undefined) fs.closeSync(fd); }
 }
@@ -79,38 +101,94 @@ function textOf(content: unknown, opts: { toolCalls: boolean; user?: boolean }):
   return parts.join("\n");
 }
 
-/**
- * Walk the active branch of a pi session file (entries form a tree via parentId; the last entry's
- * ancestor chain is the branch the user ended on) and render it as memory-relevant text.
- */
 export type Evidence = { id:string; parentId:string|null; branchHead:string|null; role:string; source:string; phase:string|null; message:any };
-export function normalizeSession(file: string): {id:string;cwd:string;evidence:Evidence[]} {
-  const raw = fs.readFileSync(file, "utf8");
-  let id = "", cwd = "";
-  const byId = new Map<string, any>();
-  let last: any = null;
-  for (const line of raw.split("\n")) {
-    if (!line.trim()) continue;
-    let e: any; try { e = JSON.parse(line); } catch { continue; }
-    if (!e || typeof e !== 'object' || Array.isArray(e)) continue;
-    if (e.type === "session") { id = e.id ?? ""; cwd = e.cwd ?? ""; continue; }
-    if (typeof e.id !== "string") continue;
-    byId.set(e.id, e); last = e;
-  }
-  // Active branch = chain from last entry to root.
-  const branch: any[] = [], seen = new Set<string>();
-  for (let cur = last; cur; cur = cur.parentId ? byId.get(cur.parentId) : null) {
-    if (seen.has(cur.id)) throw new Error("cyclic session branch");
-    seen.add(cur.id); branch.push(cur);
-  }
-  branch.reverse();
 
-  const evidence:Evidence[]=branch.filter(e=>e.type==="message"&&e.message).map(e=>({
-    id:e.id,parentId:e.parentId??null,branchHead:last?.id??null,role:e.message.role,
-    source:typeof e.message.source==="string"?e.message.source:typeof e.source==="string"?e.source:"unknown",
-    phase:typeof e.message.phase==="string"?e.message.phase:null,message:e.message,
-  }));
-  return {id,cwd,evidence};
+// A torn append can end just after a nested closing brace. For an oversized
+// last line without LF, check the outer object closed without decoding its body.
+function hasClosingBrace(line: Buffer): boolean {
+  let depth = 0, quoted = false;
+  for (let i = 0; i < line.length; i++) {
+    const byte = line[i];
+    if (quoted && byte === 92) i++; // escaped byte
+    else if (byte === 34) quoted = !quoted;
+    else if (!quoted && byte === 123) depth++;
+    else if (!quoted && byte === 125 && --depth === 0) return true;
+  }
+  return false;
+}
+
+// Pi writes the tree link before the payload. Only accept that top-level prefix
+// for oversized entries; never search message text for something resembling a link.
+function oversizedLink(line: Buffer) {
+  const prefix = line.toString("utf8", 0, 1024);
+  const match = /^\s*\{\s*"type"\s*:\s*"[\w-]+"\s*,\s*"id"\s*:\s*"([\w-]+)"\s*,\s*"parentId"\s*:\s*(?:"([\w-]+)"|null)\s*[,}]/.exec(prefix);
+  return match && { id: match[1], parentId: match[2] ?? null };
+}
+
+// Bound physical scanning too: unrelated branches and oversized rows count
+// against the raw tail window. One lookbehind byte identifies a clean boundary.
+function readBranch(fd: number, headerEnd: number): Evidence[] {
+  const size = fs.fstatSync(fd).size;
+  const start = Math.max(headerEnd, size - MAX_HISTORY_BYTES - 1);
+  const tail = Buffer.allocUnsafe(size - start);
+  for (let offset = 0; offset < tail.length;) {
+    const n = fs.readSync(fd, tail, offset, tail.length - offset, start + offset);
+    if (!n) throw new Error("session truncated during read");
+    offset += n;
+  }
+
+  // Parents precede children in Pi JSONL. Walk backwards, retaining only
+  // confirmed ancestors. A missing link leaves the verified suffix intact.
+  const evidence: Evidence[] = [], seen = new Set<string>();
+  let head: string | null = null, wanted: string | null = null;
+  for (let end = tail.length; end > 0;) {
+    const lf = tail.lastIndexOf(10, end - 1);
+    if (lf < 0 && tail.length > MAX_HISTORY_BYTES) break;
+    const unterminated = end === tail.length;
+    const line = tail.subarray(lf + 1, end);
+    end = lf;
+    if (!line.length || (line.length === 1 && line[0] === 13)) continue;
+    let entry: any;
+    if (line.length > MAX_RECORD_BYTES) {
+      if (unterminated && !hasClosingBrace(line)) continue;
+      entry = oversizedLink(line);
+      // An unknown oversized leaf might be on a completely different branch.
+      if (!entry && !head) break;
+    } else {
+      const text = line.toString("utf8");
+      if (!text.trim()) continue;
+      try { entry = JSON.parse(text); }
+      catch {
+        if (unterminated || head) continue; // interrupted append or unrelated damage
+        break;
+      }
+    }
+    if (head && entry?.id !== wanted) continue;
+    if (typeof entry?.id !== "string" || !entry.id || entry.type === "session") break;
+    head ??= entry.id;
+    seen.add(entry.id);
+    wanted = entry.parentId;
+    if (wanted !== null && (typeof wanted !== "string" || !wanted)) break;
+    if (wanted && seen.has(wanted)) throw new Error("cyclic session branch");
+    if (entry.type === "message" && entry.message) {
+      const message = entry.message;
+      evidence.push({
+        id: entry.id, parentId: wanted, branchHead: head, role: message.role,
+        source: typeof message.source === "string" ? message.source : typeof entry.source === "string" ? entry.source : "unknown",
+        phase: typeof message.phase === "string" ? message.phase : null, message,
+      });
+    }
+    if (!wanted) break;
+  }
+  return evidence.reverse();
+}
+
+export function normalizeSession(file: string): {id:string;cwd:string;evidence:Evidence[]} {
+  const fd = fs.openSync(file, "r");
+  try {
+    const { id, cwd, end } = readHeader(fd);
+    return { id, cwd, evidence: readBranch(fd, end) };
+  } finally { fs.closeSync(fd); }
 }
 
 // Host addition (not upstream): shrink tool results before stage-1 extraction. Tool output is ~70% of a

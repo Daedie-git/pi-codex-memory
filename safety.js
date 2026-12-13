@@ -77,6 +77,8 @@ export function memoryPath(root, name) {
   assertTrustedPath(root);
   if (!name || path.isAbsolute(name) || name.includes(':') || !name.endsWith('.md')) throw new Error('Invalid memory path');
   const base = fs.realpathSync(root);
+  // Treat both separators as path boundaries, as markdownFiles does on every host.
+  if (name.split(/[\\/]/).includes('..')) throw new Error('Path outside memory root');
   const target = path.resolve(base, name);
   const relative = path.relative(base, target);
   if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) throw new Error('Path outside memory root');

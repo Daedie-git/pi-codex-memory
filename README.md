@@ -4,7 +4,24 @@
 
 A standalone pi extension porting the memory behavior of [OpenAI Codex](https://github.com/openai/codex/tree/5bf132cd527311eb61bbec46562e3890eb49df80/codex-rs/memories), pinned to commit `5bf132cd527311eb61bbec46562e3890eb49df80`. Uses pi sessions, model registry and authentication; no Codex installation or account is required. Host differences and verification: [CODEX_PARITY.md](CODEX_PARITY.md).
 
-## Installation
+## Grok integration (this fork)
+
+Keep this checkout next to `grok-style-pi` with `fetchMemoryQuota` support. Add the absolute path to this checkout's `grok.ts` to Pi's user `extensions`, **instead of** loading the npm package or `index.ts`. Set `"claudeMemory": false` in `~/.pi/agent/grok-style.json` to disable Claude recall without deleting its notes. Set `~/.pi/agent/memories.json` before `/reload`, for example:
+
+```json
+{
+  "version": "v2",
+  "dual_write": false,
+  "extract_model": "openai-codex/gpt-6.3-astra",
+  "consolidation_model": "openai-codex/gpt-6.3-astra"
+}
+```
+
+The Grok entrypoint ignores in-process children and honors `PI_DISABLE_AUTO_MEMORY=1`. Before generation (including `/memories run` and `force`) it checks each selected physical account (`openai-codex` or `openai-codex-2`) once. It skips work if quota is unavailable, expired, exhausted or below 25% remaining in any window. Virtual routing is not accepted. This is an admission check, not a reservation. Recall works independently. Use `/memories status` for the latest check in this session. The standalone entrypoint has no quota check.
+
+Eligible Pi sessions from **all projects** can be processed by the selected models, including sessions created before installation. V2 stores a global summary and per-session summaries under `~/.pi/agent/memories_v2/`; it does not import Claude's notes. For V2, dual-write is ignored. Use `/memories off` to stop both generation and recall.
+
+## Standalone installation (upstream)
 
 Requires Node >=22.13, pi >=0.85.1 and Git.
 
@@ -63,10 +80,10 @@ Saved in `~/.pi/agent/memories.json`:
 
 ### Reducing background token cost
 
-Stage 1 re-reads whole rollouts, and on real sessions roughly 70% of a rollout is tool output (file reads, command stdout). Two levers, both dependency-free:
+Stage 1 reads a bounded header and the newest 8 MiB of each JSONL file (plus a boundary byte), following the active branch backwards. Records over 1 MiB contribute only recognizable Pi ancestry links, not payloads. Missing links stop traversal; other branches and oversized rows count against the scan budget. Two levers, both dependency-free:
 
 1. **Cheaper model** — `extract_model` / `consolidation_model` (above). This is by far the largest saving.
-2. **`tool_result_token_budget`** (host addition, not in Codex; default `1000`, `0` disables) — before extraction each tool result is capped to this many tokens with head+tail retained (errors keep 3x), runs of identical lines are folded to `[… same line ×N]`, and a repeated identical result becomes `[identical to tool result #N: <first line>]` (tool rows are numbered `[tool name #N]`). User and assistant text is never altered, so the extractor sees the whole conversation instead of losing its tail to one large file dump.
+2. **`tool_result_token_budget`** (host addition, not in Codex; default `1000`, `0` disables) — before extraction each tool result is capped to this many tokens with head+tail retained (errors keep 3x), runs of identical lines are folded to `[… same line ×N]`, and a repeated identical result becomes `[identical to tool result #N: <first line>]` (tool rows are numbered `[tool name #N]`). This tool-specific budget does not trim user or assistant text. The session, record and model input limits still apply.
 
 Measure on your own sessions without any model calls:
 

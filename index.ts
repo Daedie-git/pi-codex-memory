@@ -26,7 +26,14 @@ const POLLUTION_DIR = path.join(path.dirname(memoryRootFor('v1')), 'memory-pollu
 // Tools whose output is external context (codex: web search / image gen / MCP mark the thread polluted).
 const EXTERNAL_CONTEXT_TOOLS = /^(web_search|fetch_content|source_check|get_search_content|ctx_fetch_and_index|image_gen|generate_image|mcp$|mcpScript$|mcp__|mcp_)/;
 
+export type QuotaCheck = (llm: Llm, config: MemoriesConfig, signal: AbortSignal) => Promise<string | undefined>;
+
 export default function (pi: ExtensionAPI) {
+  installMemories(pi);
+}
+
+/** Hosts with subscription limits can veto generation without disabling local recall. */
+export function installMemories(pi: ExtensionAPI, checkQuota?: QuotaCheck) {
   const log = (s: string) => { try { fs.appendFileSync(LOG_FILE, `${new Date().toISOString()} ${redact(s)}\n`); } catch {} };
   const stores = new Map<MemoryVersion, MemoryStore>();
   let cfg: MemoriesConfig = loadConfig();
@@ -36,6 +43,8 @@ export default function (pi: ExtensionAPI) {
   let running: { ac: AbortController; promise: Promise<void> } | undefined;
   let llm: Llm | undefined;
   let startupTimer: ReturnType<typeof setTimeout> | undefined;
+  let quotaStatus = checkQuota ? 'not checked' : 'no host check';
+  const publish = (ctx: ExtensionContext) => ctx.ui?.setStatus?.('codex-memory', cfg.enabled && cfg.use_memories ? 'on' : 'off');
   const openStore = (version: MemoryVersion = activeVersion) => { let store = stores.get(version); if (!store) { store = new MemoryStore(memoryDbFor(version)); stores.set(version, store); } return store; };
   const pollutionFile = (id: string) => path.join(POLLUTION_DIR, createHash('sha256').update(id).digest('hex') + '.json');
   function readPollutionJournal(): string[] {
@@ -64,13 +73,29 @@ export default function (pi: ExtensionAPI) {
   async function pipeline(l: Llm, force: boolean, notify?: (m: string) => void) {
     if (running) { notify?.("memories: pipeline already running"); return; }
     const ac = new AbortController();
+    // Commands can reload cfg during the quota request. Run only the models admitted here.
+    const snapshot = cfg;
     const task = (async () => {
-      const versions: MemoryVersion[] = cfg.dual_write ? ["v1", "v2"] : [activeVersion];
+      if (checkQuota) {
+        quotaStatus = 'checking';
+        let reason: string | undefined;
+        try { reason = await checkQuota(l, snapshot, ac.signal); }
+        catch { reason = 'quota unavailable'; }
+        if (ac.signal.aborted) { quotaStatus = 'cancelled'; return; }
+        quotaStatus = reason ?? 'allowed';
+        if (reason) {
+          const message = `memories: generation skipped (${reason})`;
+          log(message);
+          notify?.(message);
+          return;
+        }
+      }
+      const versions: MemoryVersion[] = snapshot.dual_write && activeVersion === 'v1' ? ["v1", "v2"] : [activeVersion];
       const pollutedIds = readPollutionJournal();
       await Promise.allSettled(versions.map(async version => {
       if (ac.signal.aborted) return;
       try {
-        const st = openStore(version), root = memoryRootFor(version), config = { ...cfg, version };
+        const st = openStore(version), root = memoryRootFor(version), config = { ...snapshot, version };
         st.withMutation(() => {
           ensureLayout(root);
           seedExtensionInstructions(root, fs.readFileSync(path.join(PROMPTS, "extensions", "ad_hoc", "instructions.md"), "utf8"));
@@ -109,6 +134,7 @@ export default function (pi: ExtensionAPI) {
     dispatched = false;
     llm = snap(ctx);
     registerCurrentThread(ctx);
+    publish(ctx);
   });
 
   // Codex dispatches after the first user turn with input has started (not at raw session start).
@@ -126,7 +152,8 @@ export default function (pi: ExtensionAPI) {
     return { systemPrompt: event.systemPrompt + "\n\n" + ins };
   });
 
-  pi.on("session_shutdown", async () => {
+  pi.on("session_shutdown", async (_event, ctx) => {
+    ctx?.ui?.setStatus?.('codex-memory', undefined);
     if (startupTimer) clearTimeout(startupTimer);
     startupTimer = undefined;
     // Default: cancel background work (leases are marked failed and retried on a later startup).
@@ -208,10 +235,12 @@ export default function (pi: ExtensionAPI) {
             running?.ac.abort();
             if (running) await running.promise;
           }
+          publish(ctx);
           return say(`memories: ${a[0]} (restart or /reload to apply tool registration)`);
         case "generate": case "use": {
           if (a[1] !== "on" && a[1] !== "off") return say(`usage: /memories ${a[0]} on|off`, "warning");
           saveConfig(a[0] === "generate" ? { generate_memories: a[1] === "on" } : { use_memories: a[1] === "on" }); cfg = loadConfig();
+          publish(ctx);
           return say(`memories: ${a[0]}_memories=${a[1] === "on"}${a[0] === "generate" ? " (new sessions; use /memories off to stop the pipeline)" : ""}`);
         }
         case "thread": {
@@ -248,6 +277,7 @@ export default function (pi: ExtensionAPI) {
           const sumInfo = fs.existsSync(sum) ? `${fs.statSync(sum).size} bytes` : "none";
           say([
             `memories: enabled=${cfg.enabled} generate=${cfg.generate_memories} use=${cfg.use_memories} tools=${cfg.dedicated_tools}`,
+            `version=${activeVersion}  generation quota: ${quotaStatus}`,
             `root=${MEMORY_ROOT}  db=${DB_FILE}  config=${CONFIG_FILE}`,
             `stage1 rows=${st.stage1Count()}  summary=${sumInfo}  thread=${sessionId ? st.threadMemoryMode(sessionId) ?? "not indexed yet" : "ephemeral"}`,
             `phase2: ${p2 ? `${p2.status}${p2.last_error ? ` (${p2.last_error})` : ""} finished=${p2.finished_at ? new Date(p2.finished_at * 1000).toLocaleString() : "never"}` : "never run"}${running ? "  [pipeline running]" : ""}`,
