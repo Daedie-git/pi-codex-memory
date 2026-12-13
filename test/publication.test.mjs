@@ -101,6 +101,13 @@ test('a concurrent note is not marked consolidated by the earlier snapshot', asy
   assert.deepEqual(memoryWorkspaceDiff(root).changes, [{status:'added',path:'extensions/ad_hoc/notes/second.md'}]);
 });
 
+test('a summary larger than the normal file read limit can still be replaced', async t => {
+  const {file, recall, consolidate} = fixture(t, header + 'z'.repeat(8 * 1024 * 1024));
+  assert.equal(recall(), undefined);
+  assert.equal(await consolidate([write(replacement)]), 'succeeded');
+  assert.equal(fs.readFileSync(file, 'utf8'), replacement);
+});
+
 test('concurrent user edits win even when the worker leaves its snapshot unchanged', async t => {
   const {root, file, consolidate} = fixture(t);
   const result = await consolidate([{name:'read', arguments:{path:'memory_summary.md'}}], {
@@ -126,6 +133,15 @@ for (const failure of ['summary rename', 'deferred commit']) {
           CREATE TRIGGER reject_done AFTER UPDATE OF status ON jobs WHEN NEW.status='done'
           BEGIN INSERT INTO reject VALUES ('missing'); END;`);
       } finally { sql.close(); }
+      // A full disk can cause the failed commit. Restoring the summary must
+      // not allocate a new file beside it at that point.
+      const writeFile = fs.writeFileSync;
+      const fault = t.mock.method(fs, 'writeFileSync', (target, ...args) => {
+        if (String(target).startsWith(file + '.')) throw new Error('ENOSPC');
+        return writeFile(target, ...args);
+      });
+      syncBuiltinESMExports();
+      t.after(() => { fault.mock.restore(); syncBuiltinESMExports(); });
     } else {
       const rename = fs.renameSync;
       const fault = t.mock.method(fs, 'renameSync', (from, to) => {
