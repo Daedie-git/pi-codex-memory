@@ -61,7 +61,7 @@ function validateRepository(root: string, gitDir = path.join(root, '.git')) {
   }
 }
 
-function initBaseline(root: string) {
+function initBaseline(root: string, summaryDraft?: string) {
   const current = path.join(root, '.git'), next = path.join(root, '.git-next'), previous = path.join(root, '.git-previous');
   if (fs.existsSync(current)) validateRepository(root);
   // .git-next is always a throwaway; .git-previous is only needed when .git itself is missing.
@@ -73,7 +73,16 @@ function initBaseline(root: string) {
     // init under a non-.git dir records core.worktree; every command passes --work-tree, so drop it to keep config minimal.
     git(root, ['config', '--file', path.join(next, 'config'), '--unset', 'core.worktree'], { gitDir: next, allowFail: true });
     fs.writeFileSync(path.join(next, ownedMarker), fs.realpathSync(root));
-    git(root, ['add', '-f', '-A', '--', ...paths], { gitDir: next });
+    // A note added while the V2 worker ran must remain new in the next diff.
+    // Stage the worker's snapshot of extensions and the validated summary, not
+    // their live counterparts. Nothing is published while Git can still fail.
+    const inputs = summaryDraft ? [...paths, ':(exclude)extensions', ':(exclude)memory_summary.md'] : paths;
+    git(root, ['add', '-f', '-A', '--', ...inputs], { gitDir: next });
+    if (summaryDraft) {
+      const files = ['memory_summary.md'];
+      if (fs.existsSync(path.join(summaryDraft, 'extensions'))) files.push('extensions');
+      git(summaryDraft, ['add', '-f', '--', ...files], { gitDir: next });
+    }
     git(root, ['commit', '-q', '--allow-empty', '-m', 'memory baseline'], { gitDir: next });
     if (fs.existsSync(current)) { fs.renameSync(current, previous); moved = true; }
     try { fs.renameSync(next, current); }
@@ -138,8 +147,32 @@ export function writeWorkspaceDiff(root: string, diff: BaselineDiff) {
   atomicWrite(path.join(root, WORKSPACE_DIFF.FILENAME), renderWorkspaceDiffFile(diff));
 }
 
+/** V2 has a single output. Give its worker a private view of the inputs and
+ * prior summary, never a writable path to the published one. The reserved
+ * directory is invisible to the Git baseline and the retrieval tools. */
+export function createSummaryDraft(root: string): string {
+  assertTrustedPath(root);
+  const draft = fs.mkdtempSync(path.join(root, '.memory-draft-'));
+  try {
+    for (const name of ['extensions', 'rollout_summaries', 'memory_summary.md']) {
+      const source = path.join(root, name);
+      if (!fs.existsSync(source)) continue;
+      fs.cpSync(source, path.join(draft, name), {
+        recursive: true, mode: fs.constants.COPYFILE_FICLONE,
+        filter: file => {
+          const stat = fs.lstatSync(file);
+          if (!stat.isDirectory() && !(stat.isFile() && stat.nlink === 1)) throw new Error('unsafe V2 workspace input');
+          return true;
+        },
+      });
+    }
+    return draft;
+  } catch (e) { fs.rmSync(draft, {recursive: true, force: true}); throw e; }
+}
+
 /** reset_git_repository: remove the diff artifact, then re-create the repo with one commit. */
-export function resetMemoryWorkspaceBaseline(root: string) {
+export function resetMemoryWorkspaceBaseline(root: string, summaryDraft?: string) {
   removeWorkspaceDiff(root);
-  initBaseline(root);
+  initBaseline(root, summaryDraft);
+  if (summaryDraft) fs.renameSync(path.join(summaryDraft, 'memory_summary.md'), path.join(root, 'memory_summary.md'));
 }
