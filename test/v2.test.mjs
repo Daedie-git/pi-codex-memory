@@ -46,6 +46,32 @@ test('V2 evidence budgets preserve human priority and UTF-8 chunks; output exclu
   assert.ok(sanitized.rollout_summary.length < 100, 'redaction must precede truncation so credential tails cannot survive');
 });
 
+test('a trailing record outside the scan budget does not replace an earlier summary with empty evidence', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pcm-retain-'));
+  const store = new MemoryStore(path.join(dir, 'v2.sqlite'));
+  t.after(() => { store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const file = path.join(dir, 'session.jsonl');
+  fs.writeFileSync(file, [
+    {type: 'session', id: 'retain', cwd: dir},
+    {type: 'message', id: 'u', parentId: null, message: {role: 'user', content: 'remember violet'}},
+  ].map(JSON.stringify).join('\n') + '\n');
+  const thread = {id: 'retain', rolloutPath: file, cwd: dir, memoryMode: 'enabled', gitBranch: null};
+  let requests = 0;
+  const llm = {sessionModel: {provider: 'fake', id: 'test'}, registry: {complete: async () => {
+    const rollout_summary = requests++ === 0 ? 'violet' : '';
+    return {stopReason: 'stop', content: [{type: 'text', text: JSON.stringify({rollout_summary, rollout_slug: 'test'})}]};
+  }}};
+  const run = hours => {
+    store.upsertThread({...thread, updatedAtMs: Date.now() - hours * 3600e3});
+    return extract(store, {...DEFAULTS, version: 'v2'}, llm, 'self', () => {});
+  };
+  assert.equal((await run(24)).withOutput, 1);
+  fs.appendFileSync(file, JSON.stringify({type: 'message', id: 'big', parentId: 'u', message: {role: 'toolResult', content: 'x'.repeat(8 * 1024 * 1024)}}) + '\n');
+  assert.equal((await run(12)).failed, 1);
+  assert.equal(requests, 1);
+  assert.equal(store.getPhase2InputSelection(1, 30)[0].rolloutSummary, 'violet');
+});
+
 test('V2 extraction and consolidation work without MEMORY.md or raw_memories.md', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pcm-v2-')), root = path.join(dir, 'memories_v2');
   const store = new MemoryStore(path.join(dir, 'v2.sqlite'));

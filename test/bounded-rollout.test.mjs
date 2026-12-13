@@ -4,6 +4,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { SessionManager } from '@earendil-works/pi-coding-agent';
 import { normalizeSession, readSessionHeader, renderSession } from '../src/rollout.ts';
 
 const MiB = 1024 * 1024;
@@ -37,7 +38,7 @@ test('missing parents and unrecognizable oversized leaves never fall back to adj
   const file = fixture(t, [header, msg('dead', null), msg('child', 'missing'), msg('leaf', 'child')]);
   assert.deepEqual(ids(file), ['child', 'leaf']);
   fs.appendFileSync(file, '\n' + JSON.stringify({ data: { type: 'message', id: 'fake', parentId: 'dead' }, padding: 'x'.repeat(MiB), id: 'unknown', parentId: null }));
-  assert.deepEqual(ids(file), []);
+  assert.throws(() => ids(file), /session history unavailable/);
 });
 
 test('a complete final line needs no newline, but a truncated append is not a new leaf', t => {
@@ -85,4 +86,40 @@ test('physical reads stay bounded on a sparse session; a cut first row is never 
   const fd = fs.openSync(file, 'r+');
   try { fs.writeSync(fd, '\n', 64 * MiB - 1); } finally { fs.closeSync(fd); }
   assert.deepEqual(ids(file), ['fake', 'leaf']);
+});
+
+test('real SessionManager payload-first custom entries bridge to the active branch, not nested IDs', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bounded-pi-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const session = SessionManager.create(dir, dir);
+  const root = session.appendMessage({ role: 'user', content: 'keep', timestamp: 1 });
+  const dead = session.appendMessage({ role: 'assistant', content: [{ type: 'text', text: 'drop' }], timestamp: 2 });
+  session.branch(root);
+  const data = { nested: [{ id: 'fake', parentId: dead }], padding: 'x'.repeat(MiB), text: '\\"},"id":"fake"' };
+  const custom = session.appendCustomEntry('fixture', data);
+  const file = session.getSessionFile();
+  assert.deepEqual(normalizeSession(file).evidence.map(e => [e.id, e.branchHead]), [[root, custom]]);
+  const leaf = session.appendCustomMessageEntry('fixture', 'payload', false, data);
+  const { evidence, rows } = renderSession(file);
+  assert.deepEqual(evidence.map(e => [e.id, e.branchHead]), [[root, leaf]]);
+  assert.deepEqual(rows, ['[human user]\nkeep']);
+});
+
+test('unavailable branch history throws rather than returning a successful empty transcript', t => {
+  const file = fixture(t, [header]);
+  assert.deepEqual(renderSession(file).rows, []);
+  for (const leaf of [
+    'broken JSON\n', '{}', JSON.stringify({ type: 'unknown', id: 'mystery', parentId: null }),
+    msg('only', null, 'x'.repeat(MiB)),
+    JSON.stringify({ type: 'custom', id: 'tail', parentId: 'missing' }),
+    JSON.stringify({ type: 'custom', data: { id: 'fake', parentId: 'dead', text: 'x'.repeat(MiB) } }),
+    JSON.stringify({ type: 'message', id: 'huge', parentId: 'dead', message: { role: 'toolResult', content: 'x'.repeat(8 * MiB) } }) + '\n',
+  ]) {
+    fs.writeFileSync(file, [header, msg('dead', null), leaf].join('\n'));
+    assert.throws(() => normalizeSession(file), /session history unavailable/);
+    assert.throws(() => renderSession(file), /session history unavailable/);
+  }
+  fs.appendFileSync(file, JSON.stringify({ type: 'message', id: 'system', parentId: 'huge', message: { role: 'system', content: 'not evidence' } }));
+  assert.deepEqual(ids(file), ['system']);
+  assert.throws(() => renderSession(file), /session history unavailable/);
 });

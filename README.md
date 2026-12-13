@@ -17,7 +17,7 @@ Keep this checkout next to `grok-style-pi` with `fetchMemoryQuota` support. Add 
 }
 ```
 
-The Grok entrypoint ignores in-process children and honors `PI_DISABLE_AUTO_MEMORY=1`. Before generation (including `/memories run` and `force`) it checks each selected physical account (`openai-codex` or `openai-codex-2`) once. It skips work if quota is unavailable, expired, exhausted or below 25% remaining in any window. Virtual routing is not accepted. This is an admission check, not a reservation. Recall works independently. Use `/memories status` for the latest check in this session. The standalone entrypoint has no quota check.
+The Grok entrypoint ignores in-process children and honors `PI_DISABLE_AUTO_MEMORY=1`. Before generation (including `/memories run` and `force`) it checks each selected physical account (`openai-codex` or `openai-codex-2`) once. It skips work if quota is unavailable, expired, exhausted or below 25% remaining in any window. Virtual routing is not accepted. This is an admission check, not a reservation. The login is checked again for each model request. Changing or refreshing credentials stops the job until a new admission. Recall works independently. Use `/memories status` for the latest check in this session. The standalone entrypoint has no quota check.
 
 Eligible Pi sessions from **all projects** can be processed by the selected models, including sessions created before installation. V2 stores a global summary and per-session summaries under `~/.pi/agent/memories_v2/`; it does not import Claude's notes. For V2, dual-write is ignored. Use `/memories off` to stop both generation and recall.
 
@@ -48,7 +48,7 @@ Reload pi after updating. For local development, install a checkout with `pi ins
 - Phase 2 claims one global job per memory version, selects evidence by usage/recency, synchronizes rollout summaries and V1 raw memories, prunes resources, and computes a Git workspace diff. No changes plus valid artifacts means no consolidation model call.
 - When changes exist, an isolated pi SDK agent session consolidates memory through jailed file tools. General extensions, ambient project instructions, shell/network tools and recursive delegation are not loaded. SDK compaction and cancellation use the same pi model/auth route. This is tool-level containment, not Codex's OS sandbox.
 - The read path injects upstream instructions and the bounded memory summary. Citation rollout IDs update usage counts. Dedicated retrieval/note tools are optional and follow the pinned contracts.
-- V1 and V2 keep separate roots/databases. Dual-write dispatches both pipelines independently. Readiness reports the V2 threshold and summary validity; it does not change the active version.
+- V1 and V2 keep separate roots/databases. Only V1 can dispatch both pipelines via dual-write. Readiness reports the V2 threshold and summary validity; it does not change the active version.
 
 There is no separate efficient profile, FTS/vector index, QMD model, semantic retrieval, custom core snapshot or daily delta-distillation budget.
 
@@ -133,7 +133,7 @@ Models accept `provider/model-id`. By default, both stages use the current pi se
 
 Set either field back to `null` to use the current session model for that stage. Existing explicit settings remain unchanged when upgrading. Model choice is a pi host adaptation; the pinned Codex memory processing rules remain unchanged.
 
-Verified OpenAI Responses and Chat Completions requests carry the upstream strict JSON Schema. Other providers use local schema validation and are reported as compatibility mode. All outputs are locally validated. Consolidation finishes on a normal SDK assistant stop plus artifact validation; there is no custom completion tool or turn cap. No Codex account quota API is implemented.
+Verified OpenAI Responses and Chat Completions requests carry the upstream strict JSON Schema. Other providers use local schema validation and are reported as compatibility mode. All outputs are locally validated. Consolidation finishes on a normal SDK assistant stop plus artifact validation; there is no custom completion tool or turn cap. Only the Grok entrypoint checks account quota.
 
 `generate_memories: false` excludes new sessions; older eligible sessions can still be processed, as upstream does. `use_memories: false` disables summary injection and tool execution. `enabled: false` disables and cancels this process's pipeline. Version and tool registration changes require reload.
 

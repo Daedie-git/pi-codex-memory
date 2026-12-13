@@ -26,7 +26,7 @@ const POLLUTION_DIR = path.join(path.dirname(memoryRootFor('v1')), 'memory-pollu
 // Tools whose output is external context (codex: web search / image gen / MCP mark the thread polluted).
 const EXTERNAL_CONTEXT_TOOLS = /^(web_search|fetch_content|source_check|get_search_content|ctx_fetch_and_index|image_gen|generate_image|mcp$|mcpScript$|mcp__|mcp_)/;
 
-export type QuotaCheck = (llm: Llm, config: MemoriesConfig, signal: AbortSignal) => Promise<string | undefined>;
+export type QuotaCheck = (llm: Llm, config: MemoriesConfig, signal: AbortSignal) => Promise<Llm | string>;
 
 export default function (pi: ExtensionAPI) {
   installMemories(pi);
@@ -78,17 +78,19 @@ export function installMemories(pi: ExtensionAPI, checkQuota?: QuotaCheck) {
     const task = (async () => {
       if (checkQuota) {
         quotaStatus = 'checking';
-        let reason: string | undefined;
-        try { reason = await checkQuota(l, snapshot, ac.signal); }
-        catch { reason = 'quota unavailable'; }
+        let admission: Llm | string;
+        try { admission = await checkQuota(l, snapshot, ac.signal); }
+        catch { admission = 'quota unavailable'; }
         if (ac.signal.aborted) { quotaStatus = 'cancelled'; return; }
-        quotaStatus = reason ?? 'allowed';
-        if (reason) {
-          const message = `memories: generation skipped (${reason})`;
+        if (typeof admission === 'string') {
+          quotaStatus = admission;
+          const message = `memories: generation skipped (${admission})`;
           log(message);
           notify?.(message);
           return;
         }
+        quotaStatus = 'allowed';
+        l = admission;
       }
       const versions: MemoryVersion[] = snapshot.dual_write && activeVersion === 'v1' ? ["v1", "v2"] : [activeVersion];
       const pollutedIds = readPollutionJournal();
@@ -165,7 +167,7 @@ export function installMemories(pi: ExtensionAPI, checkQuota?: QuotaCheck) {
   });
 
   // External context → mark this thread polluted so it is never extracted (codex disable_on_external_context).
-  pi.on("tool_execution_end", async event => {
+  pi.on("tool_execution_end", async (event, ctx) => {
     if (!cfg.enabled || !cfg.disable_on_external_context || !sessionId || isEphemeral) return;
     const name = String(event.toolName ?? "");
     const source = pi.getAllTools?.().find(tool => tool.name === name)?.sourceInfo;
@@ -177,6 +179,7 @@ export function installMemories(pi: ExtensionAPI, checkQuota?: QuotaCheck) {
         running?.ac.abort();
         try { saveConfig({ enabled: false }); } catch {}
         cfg.enabled = false;
+        publish(ctx);
         log(`pollution exclusion persistence failed; extension disabled: ${String(e)}`);
         return;
       }
@@ -217,6 +220,7 @@ export function installMemories(pi: ExtensionAPI, checkQuota?: QuotaCheck) {
       const a = (args ?? "").trim().split(/\s+/);
       const say = (m: string, t: "info" | "warning" | "error" = "info") => { if (ctx.hasUI) ctx.ui.notify(m, t); else console.log(m); };
       cfg = loadConfig();
+      publish(ctx);
       const l = snap(ctx);
       switch (a[0]) {
         case "readiness": {

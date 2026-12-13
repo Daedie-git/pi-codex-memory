@@ -13,10 +13,10 @@ const { installMemories } = await import('../index.ts');
 const { saveConfig, DEFAULTS, memoryRootFor } = await import('../src/config.ts');
 const llm = {
   registry: {
-    find: (provider, id) => ({provider, id}), hasConfiguredAuth: () => true,
+    find: (provider, id) => ({provider, id, api: 'openai-codex-responses'}), hasConfiguredAuth: () => true,
     getApiKeyForProvider: async provider => provider,
   },
-  sessionModel: {provider: 'openai-codex', id: 'fixture'},
+  sessionModel: {provider: 'openai-codex', id: 'fixture', api: 'openai-codex-responses'},
 };
 
 test('quota admission requires all selected accounts, deduplicates equal providers, and includes the 25% boundary', async () => {
@@ -25,10 +25,10 @@ test('quota admission requires all selected accounts, deduplicates equal provide
     calls.push(id);
     return windows;
   });
-  assert.equal(await check([{usedPercent: 70}, {usedPercent: 75}]), undefined);
+  assert.equal(typeof (await check([{usedPercent: 70}, {usedPercent: 75}])).requestKey, 'function');
   assert.deepEqual(calls, ['openai-codex']);
   calls.length = 0;
-  assert.equal(await check([{usedPercent: 10}], {consolidation_model: 'openai-codex-2/fixture'}), undefined);
+  assert.equal(typeof (await check([{usedPercent: 10}], {consolidation_model: 'openai-codex-2/fixture'})).requestKey, 'function');
   assert.deepEqual(calls, ['openai-codex', 'openai-codex-2']);
   assert.match(await check([{usedPercent: 30}, {usedPercent: 75.01}]), /25%/);
   assert.match(await check([]), /unavailable/);
@@ -36,15 +36,38 @@ test('quota admission requires all selected accounts, deduplicates equal provide
   assert.match(await check([], {extract_model: 'codex-auto/fixture'}), /physical/);
 });
 
+test('rejects virtual models and stops waiting for stalled authentication on shutdown', async () => {
+  const ac = new AbortController();
+  const model = {...llm.sessionModel, api: 'pi-virtual'};
+  assert.match(await checkCodexQuota({...llm, sessionModel: model}, DEFAULTS, ac.signal, async () => []), /physical/);
+  const stalled = {...llm, registry: {getApiKeyForProvider: () => new Promise(() => {})}};
+  const pending = checkCodexQuota(stalled, DEFAULTS, ac.signal, async () => []);
+  ac.abort();
+  await assert.rejects(pending, {name: 'AbortError'});
+});
+
+test('request uses the admitted login and refuses a switch before a later call', async () => {
+  const {requestCompletion} = await import('../src/llm.ts');
+  let login = 'fixture-a';
+  const keys = [];
+  const registry = {getApiKeyForProvider: async () => login, complete: async (_m,_ctx,options) => keys.push(options.apiKey)};
+  const admitted = await checkCodexQuota({...llm, registry}, DEFAULTS, new AbortController().signal, async () => [{usedPercent:5}]);
+  await requestCompletion(admitted, llm.sessionModel, {}, {});
+  login = 'fixture-b';
+  await assert.rejects(requestCompletion(admitted, llm.sessionModel, {}, {}), /login changed/);
+  assert.deepEqual(keys, ['fixture-a']);
+});
+
 test('startup, run and force cannot bypass quota; stored V2 recall stays on and errors stay private', async () => {
   saveConfig({version: 'v2', dual_write: true});
   const root = memoryRootFor('v2');
   fs.mkdirSync(root);
-  fs.writeFileSync(path.join(root, 'memory_summary.md'), 'v1\nFixture: violet');
+  const summary = "v1\n## User Profile\n## User preferences\n## General Tips\nFixture: violet\n## What's in Memory\n";
+  fs.writeFileSync(path.join(root, 'memory_summary.md'), summary);
   const events = {}, notices = [], commands = {}, status = new Map();
   let checks = 0;
   installMemories({ on(n,h) {events[n]=h;}, registerCommand(n,c) {commands[n]=c;} }, async () => {
-    checks++;
+    if (++checks > 3) return {...llm, registry: {...llm.registry, complete: async () => ({role: 'assistant', content: [], stopReason: 'stop'})}};
     throw new Error('private upstream detail');
   });
   const ctx = {hasUI:true, ui:{notify: msg => notices.push(msg), setStatus:(k,v) => status.set(k,v)}, model: llm.sessionModel,
@@ -60,7 +83,12 @@ test('startup, run and force cannot bypass quota; stored V2 recall stays on and 
     assert.match(notices.join('\n'), /version=v2  generation quota: quota unavailable/);
     assert.doesNotMatch(notices.join('\n'), /private upstream detail/);
     assert.equal(fs.existsSync(path.join(root, 'rollout_summaries')), false);
-    await commands.memories.handler('use off',ctx);
+    await commands.memories.handler('force',ctx);
+    assert.match(notices.join('\n'), /phase2 succeeded/);
+    assert.equal(fs.existsSync(path.join(root, 'rollout_summaries')), true);
+    assert.equal(fs.existsSync(memoryRootFor('v1')), false);
+    saveConfig({use_memories: false});
+    await commands.memories.handler('status',ctx);
     assert.equal(status.get('codex-memory'), 'off');
   } finally { await events.session_shutdown({},ctx); }
 });

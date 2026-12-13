@@ -103,31 +103,52 @@ function textOf(content: unknown, opts: { toolCalls: boolean; user?: boolean }):
 
 export type Evidence = { id:string; parentId:string|null; branchHead:string|null; role:string; source:string; phase:string|null; message:any };
 
-// A torn append can end just after a nested closing brace. For an oversized
-// last line without LF, check the outer object closed without decoding its body.
-function hasClosingBrace(line: Buffer): boolean {
-  let depth = 0, quoted = false;
+// Pi puts custom data and custom_message content *before* the tree links.
+// Scan delimiters without decoding the payload; only inspect short top-level
+// fields. An unfinished outer object at EOF is a torn append, not a new leaf.
+function oversizedLink(line: Buffer) {
+  const link: Record<string, string | null> = {};
+  let depth = 0, quoted = false, start = 0;
   for (let i = 0; i < line.length; i++) {
     const byte = line[i];
-    if (quoted && byte === 92) i++; // escaped byte
-    else if (byte === 34) quoted = !quoted;
-    else if (!quoted && byte === 123) depth++;
-    else if (!quoted && byte === 125 && --depth === 0) return true;
+    if (quoted && byte === 92) { i++; continue; } // escaped byte
+    if (byte === 34) quoted = !quoted;
+    if (quoted) continue;
+    if (byte === 123 || byte === 91) { // { or [
+      if (depth++ === 0) {
+        if (byte !== 123 || start) return null;
+        start = i + 1;
+      }
+      continue;
+    }
+    if (depth === 1 && (byte === 44 || byte === 125)) { // , or }
+      if (i - start <= 1024) {
+        const field = /^\s*"(type|id|parentId)"\s*:\s*(?:"([\w-]+)"|null)\s*$/.exec(line.toString("utf8", start, i));
+        if (field) {
+          if (field[1] in link) return null;
+          link[field[1]] = field[2] ?? null;
+        }
+      }
+      start = i + 1;
+    }
+    if (byte === 125 || byte === 93) { // } or ]
+      if (--depth < 0 || (depth === 0 && byte !== 125)) return null;
+    } else if (depth === 0 && byte !== 32 && byte !== 9 && byte !== 13) return null;
   }
-  return false;
+  if (depth > 0) return undefined;
+  return link.type && link.id && "parentId" in link ? link : null;
 }
 
-// Pi writes the tree link before the payload. Only accept that top-level prefix
-// for oversized entries; never search message text for something resembling a link.
-function oversizedLink(line: Buffer) {
-  const prefix = line.toString("utf8", 0, 1024);
-  const match = /^\s*\{\s*"type"\s*:\s*"[\w-]+"\s*,\s*"id"\s*:\s*"([\w-]+)"\s*,\s*"parentId"\s*:\s*(?:"([\w-]+)"|null)\s*[,}]/.exec(prefix);
-  return match && { id: match[1], parentId: match[2] ?? null };
-}
+// Known non-message entries can legitimately form a branch without evidence.
+// A future entry type can still supply an explicit link, but not prove emptiness.
+const METADATA_TYPES = new Set([
+  "custom", "custom_message", "model_change", "thinking_level_change", "compaction",
+  "branch_summary", "label", "session_info", "usage", "context_edit",
+]);
 
 // Bound physical scanning too: unrelated branches and oversized rows count
 // against the raw tail window. One lookbehind byte identifies a clean boundary.
-function readBranch(fd: number, headerEnd: number): Evidence[] {
+function readBranch(fd: number, headerEnd: number) {
   const size = fs.fstatSync(fd).size;
   const start = Math.max(headerEnd, size - MAX_HISTORY_BYTES - 1);
   const tail = Buffer.allocUnsafe(size - start);
@@ -141,54 +162,70 @@ function readBranch(fd: number, headerEnd: number): Evidence[] {
   // confirmed ancestors. A missing link leaves the verified suffix intact.
   const evidence: Evidence[] = [], seen = new Set<string>();
   let head: string | null = null, wanted: string | null = null;
+  let incomplete = false;
   for (let end = tail.length; end > 0;) {
     const lf = tail.lastIndexOf(10, end - 1);
-    if (lf < 0 && tail.length > MAX_HISTORY_BYTES) break;
+    if (lf < 0 && tail.length > MAX_HISTORY_BYTES) { incomplete = true; break; }
     const unterminated = end === tail.length;
     const line = tail.subarray(lf + 1, end);
     end = lf;
     if (!line.length || (line.length === 1 && line[0] === 13)) continue;
     let entry: any;
     if (line.length > MAX_RECORD_BYTES) {
-      if (unterminated && !hasClosingBrace(line)) continue;
       entry = oversizedLink(line);
-      // An unknown oversized leaf might be on a completely different branch.
-      if (!entry && !head) break;
+      if (unterminated && entry === undefined) { incomplete = true; continue; }
     } else {
       const text = line.toString("utf8");
       if (!text.trim()) continue;
       try { entry = JSON.parse(text); }
       catch {
-        if (unterminated || head) continue; // interrupted append or unrelated damage
+        if (head) continue;
+        incomplete = true;
+        if (unterminated && text.trimStart().startsWith("{")) continue; // interrupted append
         break;
       }
     }
     if (head && entry?.id !== wanted) continue;
-    if (typeof entry?.id !== "string" || !entry.id || entry.type === "session") break;
+    if (typeof entry?.id !== "string" || !entry.id || typeof entry.type !== "string" || !entry.type || entry.type === "session"
+      || (entry.parentId !== null && (typeof entry.parentId !== "string" || !entry.parentId))) {
+      incomplete = true;
+      break;
+    }
+    if (line.length > MAX_RECORD_BYTES) incomplete = true;
     head ??= entry.id;
     seen.add(entry.id);
     wanted = entry.parentId;
-    if (wanted !== null && (typeof wanted !== "string" || !wanted)) break;
     if (wanted && seen.has(wanted)) throw new Error("cyclic session branch");
-    if (entry.type === "message" && entry.message) {
+    if (entry.type === "message" && typeof entry.message?.role === "string") {
       const message = entry.message;
       evidence.push({
         id: entry.id, parentId: wanted, branchHead: head, role: message.role,
         source: typeof message.source === "string" ? message.source : typeof entry.source === "string" ? entry.source : "unknown",
         phase: typeof message.phase === "string" ? message.phase : null, message,
       });
-    }
+    } else if (!METADATA_TYPES.has(entry.type)) incomplete = true;
     if (!wanted) break;
   }
-  return evidence.reverse();
+  return { evidence: evidence.reverse(), incomplete: incomplete || wanted !== null };
 }
 
-export function normalizeSession(file: string): {id:string;cwd:string;evidence:Evidence[]} {
+// Do not let an unreadable history become a successful no-output extraction:
+// that would remove a previously stored summary.
+const UNAVAILABLE = "session history unavailable: scan limit, oversized record or broken branch";
+
+function readSession(file: string) {
   const fd = fs.openSync(file, "r");
   try {
     const { id, cwd, end } = readHeader(fd);
-    return { id, cwd, evidence: readBranch(fd, end) };
+    const { evidence, incomplete } = readBranch(fd, end);
+    if (incomplete && !evidence.length) throw new Error(UNAVAILABLE);
+    return { id, cwd, evidence, incomplete };
   } finally { fs.closeSync(fd); }
+}
+
+export function normalizeSession(file: string): {id:string;cwd:string;evidence:Evidence[]} {
+  const { id, cwd, evidence } = readSession(file);
+  return { id, cwd, evidence };
 }
 
 // Host addition (not upstream): shrink tool results before stage-1 extraction. Tool output is ~70% of a
@@ -221,7 +258,7 @@ export function compactToolResult(text: string, budget: number, isError: boolean
 }
 
 export function renderSession(file: string, toolResultTokenBudget = 0): { id: string; cwd: string; text: string; rows: string[]; evidence:Evidence[] } {
-  const {id,cwd,evidence}=normalizeSession(file);
+  const { id, cwd, evidence, incomplete } = readSession(file);
 
   const out: string[] = [], rows: string[] = [];
   const questions=new Map<string,string>();
@@ -261,6 +298,7 @@ export function renderSession(file: string, toolResultTokenBudget = 0): { id: st
       if(human){rows.push(`[human user]\nAssistant question: ${questions.get(m.toolCallId)}\nHuman reply: ${t}`);questions.delete(m.toolCallId);}else rows.push(row);
     }
   }
+  if (incomplete && !rows.length) throw new Error(UNAVAILABLE);
   return { id, cwd, text: redact(out.join("\n\n")), rows: rows.map(redact), evidence };
 }
 
