@@ -48,7 +48,7 @@ test('shutdown cancels deferred startup and use off rejects existing tools', asy
   await events.session_start({}, ctx);
   await commands.memories.handler('use off', ctx);
   await assert.rejects(tools.memories_list.execute('id', {}), /disabled/);
-  await events.before_agent_start({ systemPrompt: '' }, ctx);
+  await events.before_agent_start({ systemPrompt: '', prompt: 'hello' }, ctx);
   await events.session_shutdown();
   await new Promise(resolve => setTimeout(resolve, 1650));
   assert.equal(fs.existsSync(path.join(home, 'memories', 'rollout_summaries')), false);

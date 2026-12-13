@@ -12,10 +12,14 @@ Keep this checkout next to `grok-style-pi` with `fetchMemoryQuota` support. Add 
 {
   "version": "v2",
   "dual_write": false,
-  "extract_model": "openai-codex/gpt-6.3-astra",
-  "consolidation_model": "openai-codex/gpt-6.3-astra"
+  "extract_model": "openai-codex/gpt-6-luna",
+  "extract_thinking": "low",
+  "consolidation_model": "openai-codex/gpt-6.1-terra",
+  "consolidation_thinking": "medium"
 }
 ```
+
+This example matches Codex's extraction and consolidation models without changing the chat model. Both use the same physical subscription.
 
 The Grok entrypoint ignores in-process children and honors `PI_DISABLE_AUTO_MEMORY=1`. Before generation (including `/memories run` and `force`) it checks each selected physical account (`openai-codex` or `openai-codex-2`) once. It skips work if quota is unavailable, expired, exhausted or below 25% remaining in any window. Virtual routing is not accepted. This is an admission check, not a reservation. The login is checked again for each model request. Changing or refreshing credentials stops the job until a new admission. Recall works independently. Use `/memories status` for the latest check in this session. The standalone entrypoint has no quota check.
 
@@ -43,7 +47,7 @@ Reload pi after updating. For local development, install a checkout with `pi ins
 
 ## Behavior
 
-- An eligible persistent root session dispatches the background pipeline on its first user turn. Ephemeral and subagent sessions are excluded.
+- Each user turn with text or images in a persistent root session schedules a background check. Turns arriving during a run share one follow-up check. Ephemeral sessions, subagents and custom message triggers do not schedule checks. A successful consolidation still starts a six-hour cooldown.
 - Phase 1 selects recent idle interactive sessions, claims SQLite jobs, sanitizes the active branch, requests structured extraction, and stores the validated result. Leases, bounded concurrency and retry backoff prevent duplicate work.
 - Phase 2 claims one global job per memory version, selects evidence by usage/recency, synchronizes rollout summaries and V1 raw memories, prunes resources, and computes a Git workspace diff. No changes plus valid artifacts means no consolidation model call.
 - When changes exist, an isolated pi SDK agent session consolidates memory through jailed file tools. General extensions, ambient project instructions, shell/network tools and recursive delegation are not loaded. SDK compaction and cancellation use the same pi model/auth route. This is tool-level containment, not Codex's OS sandbox.

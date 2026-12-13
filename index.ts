@@ -1,6 +1,6 @@
 // pi-codex-memory — port of OpenAI Codex memories (pinned commit in vendor/codex/reference.json).
 //
-// Startup pipeline (background, root non-ephemeral sessions, dispatched on the first user turn):
+// Startup pipeline (background, root non-ephemeral sessions, checked on every user turn):
 //   ensure layout → seed ad_hoc extension → prune stale stage-1 rows → Phase 1 → Phase 2
 // Read path: read_path.md + memory_summary.md injected as developer instructions; citations bump usage.
 // Controls: /memories [status|run|force|on|off|generate on|off|use on|off|reset]
@@ -39,10 +39,10 @@ export function installMemories(pi: ExtensionAPI, checkQuota?: QuotaCheck) {
   let cfg: MemoriesConfig = loadConfig();
   const activeVersion = cfg.version;
   const MEMORY_ROOT = memoryRootFor(activeVersion), DB_FILE = memoryDbFor(activeVersion);
-  let sessionId = "", sessionFile: string | undefined, isEphemeral = false, dispatched = false;
+  let sessionId = "", sessionFile: string | undefined, isEphemeral = false;
   let running: { ac: AbortController; promise: Promise<void> } | undefined;
-  let llm: Llm | undefined;
-  let startupTimer: ReturnType<typeof setTimeout> | undefined;
+  let pending: { llm: Llm; notify: (message: string) => void } | undefined;
+  let dispatchTimer: ReturnType<typeof setTimeout> | undefined;
   let quotaStatus = checkQuota ? 'not checked' : 'no host check';
   const publish = (ctx: ExtensionContext) => ctx.ui?.setStatus?.('codex-memory', cfg.enabled && cfg.use_memories ? 'on' : 'off');
   const openStore = (version: MemoryVersion = activeVersion) => { let store = stores.get(version); if (!store) { store = new MemoryStore(memoryDbFor(version)); stores.set(version, store); } return store; };
@@ -70,13 +70,37 @@ export function installMemories(pi: ExtensionAPI, checkQuota?: QuotaCheck) {
     });
   }
 
-  async function pipeline(l: Llm, force: boolean, notify?: (m: string) => void) {
-    if (running) { notify?.("memories: pipeline already running"); return; }
+  // Keep only the newest turn while a manual or automatic run is in flight.
+  function schedulePending() {
+    if (!pending || running || dispatchTimer) return;
+    dispatchTimer = setTimeout(() => {
+      dispatchTimer = undefined;
+      if (!pending || running) return;
+      const { llm, notify } = pending;
+      pending = undefined;
+      pipeline(llm, "automatic", notify).catch(e => {
+        log(`dispatch error: ${e}`);
+        notify("memories: background check failed; see memories.log");
+      });
+    }, 0);
+  }
+
+  function cancelPending() {
+    pending = undefined;
+    clearTimeout(dispatchTimer);
+    dispatchTimer = undefined;
+  }
+
+  async function pipeline(l: Llm, mode: "automatic" | "run" | "force", notify: (m: string) => void) {
+    if (running) { notify("memories: pipeline already running"); return; }
+    const force = mode === "force";
     const ac = new AbortController();
     // Commands can reload cfg during the quota request. Run only the models admitted here.
-    const snapshot = cfg;
+    const snapshot = mode === "automatic" ? loadConfig() : cfg;
+    if (!snapshot.enabled || !cfg.enabled) return;
     const task = (async () => {
       if (checkQuota) {
+        const previous = quotaStatus;
         quotaStatus = 'checking';
         let admission: Llm | string;
         try { admission = await checkQuota(l, snapshot, ac.signal); }
@@ -86,7 +110,7 @@ export function installMemories(pi: ExtensionAPI, checkQuota?: QuotaCheck) {
           quotaStatus = admission;
           const message = `memories: generation skipped (${admission})`;
           log(message);
-          notify?.(message);
+          if (mode !== "automatic" || admission !== previous) notify(message);
           return;
         }
         quotaStatus = 'allowed';
@@ -102,7 +126,8 @@ export function installMemories(pi: ExtensionAPI, checkQuota?: QuotaCheck) {
           ensureLayout(root);
           seedExtensionInstructions(root, fs.readFileSync(path.join(PROMPTS, "extensions", "ad_hoc", "instructions.md"), "utf8"));
         });
-        const n = indexSessions(t => st.upsertThread(t));
+        // One SQLite commit per scan, not one synchronous commit per session on every turn.
+        const n = st.withMutation(() => indexSessions(t => st.upsertThread(t)));
         for (const id of pollutedIds) st.setThreadMemoryMode(id, 'polluted');
         st.archiveMissingThreadFiles();
         log(`startup: indexed ${n} session file(s)`);
@@ -110,21 +135,20 @@ export function installMemories(pi: ExtensionAPI, checkQuota?: QuotaCheck) {
         // generate_memories controls newly created thread eligibility, not extraction of older eligible threads.
         const p1 = await phase1.run(st, config, l, sessionId, log, ac.signal);
         if (ac.signal.aborted) return;
-        if (!gitAvailable()) { log("phase2: git not available; consolidation skipped"); notify?.("memories: git not found, consolidation skipped"); return; }
+        if (!gitAvailable()) { log("phase2: git not available; consolidation skipped"); notify("memories: git not found, consolidation skipped"); return; }
         const r = await phase2.run(st, config, l, root, sessionId, log, { force, signal: ac.signal });
         log(`pipeline: phase1 claimed=${p1.claimed} out=${p1.withOutput} none=${p1.noOutput} failed=${p1.failed} tokens=${p1.tokens}; phase2=${r}`);
-        if (notify && (p1.claimed || r === "succeeded" || force || r.startsWith("failed"))) notify(`memories: phase1 ${p1.withOutput}/${p1.claimed} extracted, phase2 ${r}`);
-      } catch (e) { log(`pipeline ${version} error: ${(e as Error).stack ?? e}`); notify?.(`memories: pipeline error: ${(e as Error).message}`); }
+        if (p1.claimed || r === "succeeded" || force || r.startsWith("failed")) notify(`memories: phase1 ${p1.withOutput}/${p1.claimed} extracted, phase2 ${r}`);
+      } catch (e) { log(`pipeline ${version} error: ${(e as Error).stack ?? e}`); notify(`memories: pipeline error: ${(e as Error).message}`); }
       }));
     })();
     running = { ac, promise: task };
-    try { await task; } finally { running = undefined; }
+    try { await task; } finally { running = undefined; schedulePending(); }
   }
 
   // ---------- lifecycle ----------
   pi.on("session_start", async (_e, ctx) => {
-    if (startupTimer) clearTimeout(startupTimer);
-    startupTimer = undefined;
+    cancelPending();
     running?.ac.abort();
     if (running) await running.promise;
     const removed=migrateLegacyConfig();
@@ -133,21 +157,18 @@ export function installMemories(pi: ExtensionAPI, checkQuota?: QuotaCheck) {
     sessionFile = ctx.sessionManager.getSessionFile?.() ?? undefined;
     isEphemeral = !sessionFile;
     sessionId = ctx.sessionManager.getSessionId?.() ?? "";
-    dispatched = false;
-    llm = snap(ctx);
     registerCurrentThread(ctx);
     publish(ctx);
   });
 
-  // Codex dispatches after the first user turn with input has started (not at raw session start).
   pi.on("before_agent_start", async (event, ctx) => {
-    llm = snap(ctx);
-    const l = llm;
-    if (!dispatched && cfg.enabled && !isEphemeral && !isSubagent() && sessionId) {
-      dispatched = true;
-      startupTimer = setTimeout(() => { startupTimer = undefined; pipeline(l, false, m => { try { if (ctx.hasUI) ctx.ui.notify(m, "info"); } catch {} }).catch(e => log(`dispatch error: ${e}`)); }, 0);
-    }
     if (!cfg.enabled) return;
+    // Older Pi versions only fire this hook for users and omit messageType.
+    const userInput = (!("messageType" in event) || event.messageType === "user") && (event.prompt.trim() || event.images?.length);
+    if (userInput && !isEphemeral && !isSubagent() && sessionId) {
+      pending = { llm: snap(ctx), notify: m => { try { if (ctx.hasUI) ctx.ui.notify(m, "info"); } catch { /* replaced session */ } } };
+      schedulePending();
+    }
     if (!cfg.use_memories) return;
     const ins = buildDeveloperInstructions(MEMORY_ROOT, activeVersion);
     if (!ins) return;
@@ -156,9 +177,8 @@ export function installMemories(pi: ExtensionAPI, checkQuota?: QuotaCheck) {
 
   pi.on("session_shutdown", async (_event, ctx) => {
     ctx?.ui?.setStatus?.('codex-memory', undefined);
-    if (startupTimer) clearTimeout(startupTimer);
-    startupTimer = undefined;
-    // Default: cancel background work (leases are marked failed and retried on a later startup).
+    cancelPending();
+    // Default: cancel background work (leases are marked failed and retried on a later turn).
     // PI_CODEX_MEMORY_WAIT_ON_SHUTDOWN=1 lets headless smoke runs drain the pipeline instead.
     if (running && process.env.PI_CODEX_MEMORY_WAIT_ON_SHUTDOWN === "1") { try { await running.promise; } catch {} }
     running?.ac.abort();
@@ -176,6 +196,7 @@ export function installMemories(pi: ExtensionAPI, checkQuota?: QuotaCheck) {
       try {
         atomicWrite(pollutionFile(sessionId), JSON.stringify(sessionId));
       } catch (e) {
+        cancelPending();
         running?.ac.abort();
         try { saveConfig({ enabled: false }); } catch {}
         cfg.enabled = false;
@@ -229,13 +250,12 @@ export function installMemories(pi: ExtensionAPI, checkQuota?: QuotaCheck) {
         }
         case "run": case "force": {
           if (!cfg.enabled) return say("memories: feature disabled (set enabled=true in memories.json)", "warning");
-          say("memories: running pipeline…"); await pipeline(l, a[0] === "force", say); return;
+          say("memories: running pipeline…"); await pipeline(l, a[0], say); return;
         }
         case "on": case "off":
           saveConfig({ enabled: a[0] === "on" }); cfg = loadConfig();
           if (!cfg.enabled) {
-            if (startupTimer) clearTimeout(startupTimer);
-            startupTimer = undefined;
+            cancelPending();
             running?.ac.abort();
             if (running) await running.promise;
           }
@@ -262,8 +282,7 @@ export function installMemories(pi: ExtensionAPI, checkQuota?: QuotaCheck) {
         case "reset": {
           const ok = ctx.hasUI ? await ctx.ui.confirm("Reset memories?", `Delete both V1 and V2 memory files and databases under ${path.dirname(MEMORY_ROOT)}?`) : false;
           if (!ok) return say("memories: reset cancelled");
-          if (startupTimer) clearTimeout(startupTimer);
-          startupTimer = undefined;
+          cancelPending();
           running?.ac.abort();
           if (running) await running.promise;
           try {
