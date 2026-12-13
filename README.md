@@ -47,7 +47,7 @@ Reload pi after updating. For local development, install a checkout with `pi ins
 
 ## Behavior
 
-- Each user turn with text or images in a persistent root session schedules a background check. Turns arriving during a run share one follow-up check. Ephemeral sessions, subagents and custom message triggers do not schedule checks. A successful consolidation still starts a six-hour cooldown.
+- Each user message with text or images delivered in a persistent root session schedules a background check, including queued follow-ups and steering. Turns arriving during a run share one follow-up check. Ephemeral sessions, subagents and custom message triggers do not schedule checks. A successful consolidation still starts a six-hour cooldown.
 - Phase 1 selects recent idle interactive sessions, claims SQLite jobs, sanitizes the active branch, requests structured extraction, and stores the validated result. Leases, bounded concurrency and retry backoff prevent duplicate work.
 - Phase 2 claims one global job per memory version, selects evidence by usage/recency, synchronizes rollout summaries and V1 raw memories, prunes resources, and computes a Git workspace diff. No changes plus valid artifacts means no consolidation model call.
 - When changes exist, an isolated pi SDK agent session consolidates memory through jailed file tools. General extensions, ambient project instructions, shell/network tools and recursive delegation are not loaded. SDK compaction and cancellation use the same pi model/auth route. This is tool-level containment, not Codex's OS sandbox.

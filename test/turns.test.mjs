@@ -30,23 +30,27 @@ async function session(t, check, persistent = true) {
   t.after(shutdown);
   await start();
   return {notices, start, shutdown, command: arg => command(arg, ctx),
-    turn: (event = {messageType: 'user', prompt: 'hello'}, id = 'chat') =>
-      hooks.before_agent_start({systemPrompt: '', ...event}, {...ctx, model: {id}})};
+    prepare: () => hooks.before_agent_start({systemPrompt: '', prompt: 'hello', messageType: 'user'}, ctx),
+    turn: (message = {role: 'user', content: 'hello'}, id = 'chat') =>
+      hooks.message_start({message}, {...ctx, model: {id}})};
 }
 
 test('only user input schedules checks; a denied turn retries without repeated notices', async t => {
   let checks = 0;
-  const {turn, notices, command} = await session(t, async () => { checks++; return 'low quota'; });
-  await turn({messageType: 'custom', message: {content: 'notification'}});
-  await turn({messageType: 'user', prompt: '  '});
+  const {prepare, turn, notices, command} = await session(t, async () => { checks++; return 'low quota'; });
+  await prepare();
+  await turn({role: 'custom', content: 'notification'});
+  await turn({role: 'assistant', content: [{type: 'text', text: 'answer'}]});
+  await turn({role: 'user', content: '  '});
   await nextTurn();
   assert.equal(checks, 0);
   await turn();
   assert.equal(checks, 0, 'admission is deferred');
   await nextTurn();
-  await turn({messageType: 'user', prompt: '', images: [{}]});
+  // A queued follow-up is delivered without preparing another agent run.
+  await turn({role: 'user', content: [{type: 'text', text: 'follow-up'}]});
   await nextTurn();
-  await turn({prompt: 'older Pi'});
+  await turn({role: 'user', content: [{type: 'image'}]});
   await nextTurn();
   assert.equal(checks, 3);
   assert.equal(notices.filter(m => m.includes('low quota')).length, 1);

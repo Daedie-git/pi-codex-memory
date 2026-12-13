@@ -77,6 +77,7 @@ test('startup, run and force cannot bypass quota; stored V2 recall stays on and 
     assert.equal(status.get('codex-memory'), 'on');
     const result = await events.before_agent_start({systemPrompt:'system',prompt:'hello'},ctx);
     assert.match(result.systemPrompt, /Fixture: violet/);
+    await events.message_start({message: {role: 'user', content: 'hello'}}, ctx);
     await new Promise(resolve => setTimeout(resolve, 20));
     for (const command of ['run','force','status']) await commands.memories.handler(command,ctx);
     assert.equal(checks,3);

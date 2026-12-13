@@ -161,15 +161,18 @@ export function installMemories(pi: ExtensionAPI, checkQuota?: QuotaCheck) {
     publish(ctx);
   });
 
+  // Pi delivers queued user messages without another before_agent_start.
+  pi.on("message_start", ({ message }, ctx) => {
+    if (message.role !== "user" || !cfg.enabled || isEphemeral || isSubagent() || !sessionId) return;
+    const input = message.content;
+    const hasInput = typeof input === "string" ? input.trim() : input.some(p => p.type === "image" || (p.type === "text" && p.text.trim()));
+    if (!hasInput) return;
+    pending = { llm: snap(ctx), notify: m => { try { if (ctx.hasUI) ctx.ui.notify(m, "info"); } catch { /* replaced session */ } } };
+    schedulePending();
+  });
+
   pi.on("before_agent_start", async (event, ctx) => {
-    if (!cfg.enabled) return;
-    // Older Pi versions only fire this hook for users and omit messageType.
-    const userInput = (!("messageType" in event) || event.messageType === "user") && (event.prompt.trim() || event.images?.length);
-    if (userInput && !isEphemeral && !isSubagent() && sessionId) {
-      pending = { llm: snap(ctx), notify: m => { try { if (ctx.hasUI) ctx.ui.notify(m, "info"); } catch { /* replaced session */ } } };
-      schedulePending();
-    }
-    if (!cfg.use_memories) return;
+    if (!cfg.enabled || !cfg.use_memories) return;
     const ins = buildDeveloperInstructions(MEMORY_ROOT, activeVersion);
     if (!ins) return;
     return { systemPrompt: event.systemPrompt + "\n\n" + ins };
