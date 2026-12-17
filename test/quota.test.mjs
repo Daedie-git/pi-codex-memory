@@ -66,7 +66,7 @@ test('startup, run and force cannot bypass quota; stored V2 recall stays on and 
   fs.writeFileSync(path.join(root, 'memory_summary.md'), summary);
   const events = {}, notices = [], commands = {}, status = new Map();
   let checks = 0;
-  installMemories({ on(n,h) {events[n]=h;}, registerCommand(n,c) {commands[n]=c;} }, async () => {
+  installMemories({ events: {on(n,h) {events[n]=h;}}, on(n,h) {events[n]=h;}, registerCommand(n,c) {commands[n]=c;} }, async () => {
     if (++checks > 3) return {...llm, registry: {...llm.registry, complete: async () => ({role: 'assistant', content: [], stopReason: 'stop'})}};
     throw new Error('private upstream detail');
   });
@@ -77,6 +77,22 @@ test('startup, run and force cannot bypass quota; stored V2 recall stays on and 
     assert.equal(status.get('codex-memory'), 'on');
     const result = await events.before_agent_start({systemPrompt:'system',prompt:'hello'},ctx);
     assert.match(result.systemPrompt, /Fixture: violet/);
+    const codex = {...ctx, model: {api:'openai-codex-responses'}};
+    const options = {sections:{}};
+    assert.equal(await events.before_agent_start({systemPrompt:'system',systemPromptOptions:options},codex), undefined);
+    assert.deepEqual(options.sections, {});
+    const payload = {input:[{role:'user', content:'task'}]};
+    const sent = events.before_provider_request({payload},codex);
+    assert.match(sent.input[0].content, /Fixture: violet/);
+    assert.deepEqual(sent.input.slice(1), payload.input);
+    let recall;
+    events['codex-compaction:recall']({accept(text) {recall=text;}});
+    assert.equal(recall, sent.input[0].content);
+    assert.equal(events.before_provider_request({payload:{input:[]}},codex), undefined);
+    const auto = {...ctx, model: {api:'pi-virtual', provider:'codex-auto'}};
+    assert.equal(await events.before_agent_start({systemPrompt:'system',systemPromptOptions:options},auto), undefined);
+    assert.deepEqual(events.before_provider_request({payload},auto), sent);
+    assert.equal(events.before_provider_request({payload},{...auto,model:{api:'pi-virtual',provider:'other'}}), undefined);
     await events.message_start({message: {role: 'user', content: 'hello'}}, ctx);
     await new Promise(resolve => setTimeout(resolve, 20));
     for (const command of ['run','force','status']) await commands.memories.handler(command,ctx);
@@ -88,6 +104,11 @@ test('startup, run and force cannot bypass quota; stored V2 recall stays on and 
     assert.match(notices.join('\n'), /phase2 succeeded/);
     assert.equal(fs.existsSync(path.join(root, 'rollout_summaries')), true);
     assert.equal(fs.existsSync(memoryRootFor('v1')), false);
+    ctx.ui.confirm = async () => true;
+    await commands.memories.handler('reset',ctx);
+    assert.match(notices.join('\n'), /reset complete/);
+    events['codex-compaction:recall']({accept() {assert.fail('deleted memory sent to compaction');}});
+    assert.equal(events.before_provider_request({payload},codex), undefined);
     saveConfig({use_memories: false});
     await commands.memories.handler('status',ctx);
     assert.equal(status.get('codex-memory'), 'off');

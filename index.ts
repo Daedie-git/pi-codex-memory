@@ -146,8 +146,30 @@ export function installMemories(pi: ExtensionAPI, checkQuota?: QuotaCheck) {
     try { await task; } finally { running = undefined; schedulePending(); }
   }
 
+  // Keep recall out of Pi's persisted prompt sections. A forced systemPrompt on
+  // modern Pi would collapse every historical tool update into the first item.
+  let recall: string | undefined;
+  const activeRecall = () => cfg.enabled && cfg.use_memories ? recall : undefined;
+  const codexRequest = (model: ExtensionContext['model']) => model?.api === 'openai-codex-responses' ||
+    (model?.api === 'pi-virtual' && model.provider === 'codex-auto');
+  pi.on('before_provider_request', ({payload}, ctx) => {
+    const text = activeRecall();
+    if (!text || !codexRequest(ctx.model)) return;
+    if (!payload || typeof payload !== 'object' || !('input' in payload) || !Array.isArray(payload.input)) {
+      ctx.abort();
+      throw new Error('Unexpected Codex memory request shape.');
+    }
+    if (!payload.input.length) return;
+    return {...payload, input: [{role: 'developer', content: text}, ...payload.input]};
+  });
+  pi.events?.on('codex-compaction:recall', query => {
+    const text = activeRecall();
+    if (text && query && typeof query === 'object' && 'accept' in query && typeof query.accept === 'function') query.accept(text);
+  });
+
   // ---------- lifecycle ----------
   pi.on("session_start", async (_e, ctx) => {
+    recall = undefined;
     cancelPending();
     running?.ac.abort();
     if (running) await running.promise;
@@ -172,16 +194,23 @@ export function installMemories(pi: ExtensionAPI, checkQuota?: QuotaCheck) {
   });
 
   pi.on("before_agent_start", async (event, ctx) => {
+    recall = undefined;
     if (!cfg.enabled || !cfg.use_memories) return;
     // A validated file can still be rolled back if SQLite rejects COMMIT.
     // Take the same short writer lock as publication, not a WAL read snapshot.
     const read = () => buildDeveloperInstructions(MEMORY_ROOT, activeVersion);
     const ins = activeVersion === 'v2' ? openStore().withMutation(read) : read();
     if (!ins) return;
+    if (codexRequest(ctx.model) && event.systemPromptOptions && 'sections' in event.systemPromptOptions) {
+      recall = ins;
+      return;
+    }
     return { systemPrompt: event.systemPrompt + "\n\n" + ins };
   });
 
+  pi.on('model_select', () => { recall = undefined; });
   pi.on("session_shutdown", async (_event, ctx) => {
+    recall = undefined;
     ctx?.ui?.setStatus?.('codex-memory', undefined);
     cancelPending();
     // Default: cancel background work (leases are marked failed and retried on a later turn).
@@ -206,6 +235,7 @@ export function installMemories(pi: ExtensionAPI, checkQuota?: QuotaCheck) {
         running?.ac.abort();
         try { saveConfig({ enabled: false }); } catch {}
         cfg.enabled = false;
+        recall = undefined;
         publish(ctx);
         log(`pollution exclusion persistence failed; extension disabled: ${String(e)}`);
         return;
@@ -247,6 +277,7 @@ export function installMemories(pi: ExtensionAPI, checkQuota?: QuotaCheck) {
       const a = (args ?? "").trim().split(/\s+/);
       const say = (m: string, t: "info" | "warning" | "error" = "info") => { if (ctx.hasUI) ctx.ui.notify(m, t); else console.log(m); };
       cfg = loadConfig();
+      if (!cfg.enabled || !cfg.use_memories) recall = undefined;
       publish(ctx);
       const l = snap(ctx);
       switch (a[0]) {
@@ -261,6 +292,7 @@ export function installMemories(pi: ExtensionAPI, checkQuota?: QuotaCheck) {
         case "on": case "off":
           saveConfig({ enabled: a[0] === "on" }); cfg = loadConfig();
           if (!cfg.enabled) {
+            recall = undefined;
             cancelPending();
             running?.ac.abort();
             if (running) await running.promise;
@@ -271,6 +303,7 @@ export function installMemories(pi: ExtensionAPI, checkQuota?: QuotaCheck) {
           if (a[1] !== "on" && a[1] !== "off") return say(`usage: /memories ${a[0]} on|off`, "warning");
           saveConfig(a[0] === "generate" ? { generate_memories: a[1] === "on" } : { use_memories: a[1] === "on" }); cfg = loadConfig();
           publish(ctx);
+          if (!cfg.use_memories) recall = undefined;
           return say(`memories: ${a[0]}_memories=${a[1] === "on"}${a[0] === "generate" ? " (new sessions; use /memories off to stop the pipeline)" : ""}`);
         }
         case "thread": {
@@ -288,6 +321,7 @@ export function installMemories(pi: ExtensionAPI, checkQuota?: QuotaCheck) {
         case "reset": {
           const ok = ctx.hasUI ? await ctx.ui.confirm("Reset memories?", `Delete both V1 and V2 memory files and databases under ${path.dirname(MEMORY_ROOT)}?`) : false;
           if (!ok) return say("memories: reset cancelled");
+          recall = undefined;
           cancelPending();
           running?.ac.abort();
           if (running) await running.promise;

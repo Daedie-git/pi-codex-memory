@@ -140,7 +140,7 @@ Set either field back to `null` to use the current session model for that stage.
 
 Verified OpenAI Responses and Chat Completions requests carry the upstream strict JSON Schema. Other providers use local schema validation and are reported as compatibility mode. All outputs are locally validated. Consolidation finishes on a normal SDK assistant stop plus artifact validation; there is no custom completion tool or turn cap. Only the Grok entrypoint checks account quota.
 
-`generate_memories: false` excludes new sessions; older eligible sessions can still be processed, as upstream does. `use_memories: false` disables summary injection and tool execution. `enabled: false` disables and cancels this process's pipeline. Version and tool registration changes require reload.
+`generate_memories: false` excludes new sessions; older eligible sessions can still be processed, as upstream does. `use_memories: false` disables summary injection and tool execution. On Pi with structured prompt sections, Codex receives recall as a request-only developer message instead of a forced prompt, so tool changes stay in historical order. A compatible native compaction extension also sends that recall to Codex for compaction. Recall is not written as a local prompt section; the provider's opaque checkpoint may reflect it. `enabled: false` disables and cancels this process's pipeline. Version and tool registration changes require reload.
 
 ## Commands and tools
 
