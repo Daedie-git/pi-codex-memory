@@ -65,6 +65,15 @@ test('auto selects one eligible physical login for both stages, rechecks before 
   assert.equal(cfg.extract_model, 'codex-auto/extractor');
 });
 
+test('a single auto stage follows the explicitly pinned login', async () => {
+  const cfg = {...DEFAULTS, extract_model: 'openai-codex-2/x', consolidation_model: 'codex-auto/y'};
+  const job = await checkCodexQuota(llm, cfg, new AbortController().signal, async key => {
+    assert.equal(key, 'openai-codex-2');
+    return [{usedPercent: 0}];
+  });
+  assert.equal(resolveMemoryModel(job, cfg.consolidation_model).model.provider, 'openai-codex-2');
+});
+
 test('session auto checks the full model pair, discarding providers missing a stage', async () => {
   const sessionModel = llm.registry.find('codex-auto', 'extractor');
   const registry = {...llm.registry, find: (provider, id) => provider === 'openai-codex' && id === 'other' ? undefined : llm.registry.find(provider, id)};
@@ -149,5 +158,33 @@ test('startup, run and force cannot bypass quota; stored V2 recall stays on and 
     saveConfig({use_memories: false});
     await commands.memories.handler('status',ctx);
     assert.equal(status.get('codex-memory'), 'off');
+  } finally { await events.session_shutdown({},ctx); }
+});
+
+test('quota loss stops generation and releases the same rollout for immediate retry', async () => {
+  saveConfig({...DEFAULTS, dual_write: false, extract_model: 'codex-auto/x', consolidation_model: 'codex-auto/y'});
+  const dir = path.join(home, 'sessions', 'workspace');
+  fs.mkdirSync(dir, {recursive:true});
+  const file = path.join(dir, 'history.jsonl');
+  fs.writeFileSync(file, [
+    {type:'session', id:'history', cwd:home},
+    {type:'message', id:'user', parentId:null, message:{role:'user', content:'remember this workflow'}},
+  ].map(JSON.stringify).join('\n'));
+  const old = new Date(Date.now() - 86400e3);
+  fs.utimesSync(file, old, old);
+  const events = {}, commands = {}, notices = [];
+  let checks = 0, sent = 0;
+  installMemories({on(n,h) {events[n]=h;}, registerCommand(n,c) {commands[n]=c;}}, (l,cfg,signal) =>
+    checkCodexQuota(l, cfg, signal, async () => [{usedPercent: ++checks % 2 ? 0 : 76}]));
+  const ctx = {hasUI:true, ui:{notify: msg => notices.push(msg)}, model: llm.sessionModel,
+    sessionManager:{getSessionFile: () => path.join(home, 'current.jsonl'), getSessionId: () => 'current'},
+    modelRegistry: {...llm.registry, complete() { sent++; throw Error('unexpected model call'); }}};
+  try {
+    await events.session_start({},ctx);
+    for (let i=0; i<4; i++) await commands.memories.handler('run',ctx);
+    assert.equal(notices.filter(m => m.includes('generation stopped')).length, 4, notices.join('\n'));
+    assert.equal(checks, 8);
+    assert.equal(sent, 0);
+    assert.doesNotMatch(notices.join('\n'), /phase2/);
   } finally { await events.session_shutdown({},ctx); }
 });

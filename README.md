@@ -21,7 +21,7 @@ Keep this checkout next to `grok-style-pi` with `fetchMemoryQuota` support. Add 
 
 This example matches Codex's extraction and consolidation models without changing the chat model. Both use the same physical subscription.
 
-The Grok entrypoint ignores in-process children and honors `PI_DISABLE_AUTO_MEMORY=1`. With the Codex accounts extension installed, `codex-auto` selects the first signed-in account that supports all automatic stages and has at least 25% remaining in every reported window. Explicit `openai-codex` and `openai-codex-2` settings still pin their stages. The same rules apply to the session model when a setting is null.
+The Grok entrypoint ignores in-process children and honors `PI_DISABLE_AUTO_MEMORY=1`. With the Codex accounts extension installed, `codex-auto` selects the first signed-in account that supports all automatic stages and has at least 25% remaining in every reported window. Explicit `openai-codex` and `openai-codex-2` settings still pin their stages. If only one stage is automatic, it follows the other stage’s pinned account. The same rules apply to the session model when a setting is null.
 
 Generation (including `/memories run` and `force`) uses only the verified physical logins, never the chat router’s paid fallback. It checks allowance before admission and each model request. Missing, expired or low quota, or a credential change, blocks further requests until the next eligible job. This is not a reservation against concurrent use. Recall works independently. Use `/memories status` to see the last admission and selected providers. The standalone entrypoint has no quota check.
 

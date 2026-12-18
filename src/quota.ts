@@ -62,7 +62,8 @@ export async function checkCodexQuota(llm: Llm, config: MemoriesConfig, signal: 
   }
   if (automatic.size) {
     const problems: string[] = [];
-    for (const provider of ['openai-codex', 'openai-codex-2']) {
+    const providers = admitted.size ? admitted.keys() : ['openai-codex', 'openai-codex-2'];
+    for (const provider of providers) {
       const candidates = new Map<string | null, MemoryModel>();
       for (const [spec, id] of automatic) {
         const model = llm.registry.find(provider, id);

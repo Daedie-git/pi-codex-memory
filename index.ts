@@ -115,7 +115,21 @@ export function installMemories(pi: ExtensionAPI, checkQuota?: QuotaCheck) {
         }
         const providers = new Set(Array.from(admission.admittedModels?.values() ?? [], model => model.provider));
         quotaStatus = providers.size ? `allowed (${[...providers].join(', ')})` : 'allowed';
-        l = admission;
+        const { requestKey } = admission;
+        l = !requestKey ? admission : { ...admission, async requestKey(model, signal) {
+          try { return await requestKey(model, signal); }
+          catch (error) {
+            // Cancel the whole job so pending extractions release their claims without spending retries.
+            if (!ac.signal.aborted && !signal?.aborted) {
+              ac.abort();
+              quotaStatus = 'quota or login unavailable';
+              const message = `memories: generation stopped (${quotaStatus})`;
+              log(message);
+              notify(message);
+            }
+            throw error;
+          }
+        }};
       }
       const versions: MemoryVersion[] = snapshot.dual_write && activeVersion === 'v1' ? ["v1", "v2"] : [activeVersion];
       const pollutedIds = readPollutionJournal();
@@ -138,6 +152,7 @@ export function installMemories(pi: ExtensionAPI, checkQuota?: QuotaCheck) {
         if (ac.signal.aborted) return;
         if (!gitAvailable()) { log("phase2: git not available; consolidation skipped"); notify("memories: git not found, consolidation skipped"); return; }
         const r = await phase2.run(st, config, l, root, sessionId, log, { force, signal: ac.signal });
+        if (ac.signal.aborted) return;
         log(`pipeline: phase1 claimed=${p1.claimed} out=${p1.withOutput} none=${p1.noOutput} failed=${p1.failed} tokens=${p1.tokens}; phase2=${r}`);
         if (p1.claimed || r === "succeeded" || force || r.startsWith("failed")) notify(`memories: phase1 ${p1.withOutput}/${p1.claimed} extracted, phase2 ${r}`);
       } catch (e) { log(`pipeline ${version} error: ${(e as Error).stack ?? e}`); notify(`memories: pipeline error: ${(e as Error).message}`); }
