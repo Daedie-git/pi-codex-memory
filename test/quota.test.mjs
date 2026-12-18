@@ -9,11 +9,12 @@ process.env.PI_CODEX_MEMORY_HOME = home;
 process.env.PI_CODEX_MEMORY_SESSIONS = path.join(home, 'sessions');
 test.after(() => fs.rmSync(home, { recursive: true, force: true }));
 const { checkCodexQuota } = await import('../src/quota.ts');
+const { resolveMemoryModel, requestCompletion } = await import('../src/llm.ts');
 const { installMemories } = await import('../index.ts');
 const { saveConfig, DEFAULTS, memoryRootFor } = await import('../src/config.ts');
 const llm = {
   registry: {
-    find: (provider, id) => ({provider, id, api: 'openai-codex-responses'}), hasConfiguredAuth: () => true,
+    find: (provider, id) => ({provider, id, api: provider === 'codex-auto' ? 'pi-virtual' : 'openai-codex-responses'}), hasConfiguredAuth: () => true,
     getApiKeyForProvider: async provider => provider,
   },
   sessionModel: {provider: 'openai-codex', id: 'fixture', api: 'openai-codex-responses'},
@@ -33,10 +34,47 @@ test('quota admission requires all selected accounts, deduplicates equal provide
   assert.match(await check([{usedPercent: 30}, {usedPercent: 75.01}]), /25%/);
   assert.match(await check([]), /unavailable/);
   assert.match(await check([{usedPercent: 0, resetsAt: 1}]), /unavailable/);
-  assert.match(await check([], {extract_model: 'codex-auto/fixture'}), /physical/);
+  assert.match(await check([], {extract_model: 'codex-auto/fixture'}), /unavailable/);
 });
 
-test('rejects virtual models and stops waiting for stalled authentication on shutdown', async () => {
+test('auto selects one eligible physical login for both stages, rechecks before every call and never routes to credits', async () => {
+  const cfg = {...DEFAULTS, extract_model: 'codex-auto/extractor', consolidation_model: 'codex-auto/consolidator'};
+  const calls = [], sent = [];
+  const registry = {...llm.registry, complete: async (model, _, opts) => sent.push([model.provider, model.id, opts.apiKey])};
+  let first = 100, second = 75;
+  const run = () => checkCodexQuota({...llm, registry}, cfg, new AbortController().signal, async key => {
+    calls.push(key);
+    if (key === 'openai-codex' && first === 100) throw Error('private upstream error');
+    return [{usedPercent: 5}, {usedPercent: key === 'openai-codex' ? first : second}];
+  });
+  const job = await run();
+  assert.deepEqual(calls, ['openai-codex', 'openai-codex-2']);
+  for (const spec of [cfg.extract_model, cfg.consolidation_model]) {
+    await requestCompletion(job, resolveMemoryModel(job, spec).model, {}, {});
+  }
+  assert.deepEqual(sent, ['extractor', 'consolidator'].map(id => ['openai-codex-2', id, 'openai-codex-2']));
+  assert.deepEqual(calls.slice(2), ['openai-codex-2', 'openai-codex-2']);
+  second = 76;
+  await assert.rejects(requestCompletion(job, resolveMemoryModel(job, cfg.extract_model).model, {}, {}), /25%/);
+  assert.equal(sent.length, 2);
+  const denied = await run();
+  assert.match(denied, /openai-codex: quota unavailable or exhausted; openai-codex-2: less than 25%/);
+  assert.doesNotMatch(denied, /private/);
+  first = 0;
+  assert.equal(resolveMemoryModel(await run(), cfg.extract_model).model.provider, 'openai-codex');
+  assert.equal(cfg.extract_model, 'codex-auto/extractor');
+});
+
+test('session auto checks the full model pair, discarding providers missing a stage', async () => {
+  const sessionModel = llm.registry.find('codex-auto', 'extractor');
+  const registry = {...llm.registry, find: (provider, id) => provider === 'openai-codex' && id === 'other' ? undefined : llm.registry.find(provider, id)};
+  const job = await checkCodexQuota({sessionModel, registry}, {...DEFAULTS, consolidation_model:'codex-auto/other'}, new AbortController().signal,
+    async key => { assert.equal(key, 'openai-codex-2'); return [{usedPercent: 0}]; });
+  assert.equal(resolveMemoryModel(job, null).model.provider, 'openai-codex-2');
+  assert.equal(resolveMemoryModel(job, 'codex-auto/other').model.provider, 'openai-codex-2');
+});
+
+test('rejects unrelated virtual models and stops waiting for stalled authentication on shutdown', async () => {
   const ac = new AbortController();
   const model = {...llm.sessionModel, api: 'pi-virtual'};
   assert.match(await checkCodexQuota({...llm, sessionModel: model}, DEFAULTS, ac.signal, async () => []), /physical/);
@@ -47,7 +85,6 @@ test('rejects virtual models and stops waiting for stalled authentication on shu
 });
 
 test('request uses the admitted login and refuses a switch before a later call', async () => {
-  const {requestCompletion} = await import('../src/llm.ts');
   let login = 'fixture-a';
   const keys = [];
   const registry = {getApiKeyForProvider: async () => login, complete: async (_m,_ctx,options) => keys.push(options.apiKey)};

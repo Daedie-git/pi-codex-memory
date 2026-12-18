@@ -12,16 +12,18 @@ Keep this checkout next to `grok-style-pi` with `fetchMemoryQuota` support. Add 
 {
   "version": "v2",
   "dual_write": false,
-  "extract_model": "openai-codex/gpt-6-luna",
+  "extract_model": "codex-auto/gpt-6-luna",
   "extract_thinking": "low",
-  "consolidation_model": "openai-codex/gpt-6.1-terra",
+  "consolidation_model": "codex-auto/gpt-6.1-terra",
   "consolidation_thinking": "medium"
 }
 ```
 
 This example matches Codex's extraction and consolidation models without changing the chat model. Both use the same physical subscription.
 
-The Grok entrypoint ignores in-process children and honors `PI_DISABLE_AUTO_MEMORY=1`. Before generation (including `/memories run` and `force`) it checks each selected physical account (`openai-codex` or `openai-codex-2`) once. It skips work if quota is unavailable, expired, exhausted or below 25% remaining in any window. Virtual routing is not accepted. This is an admission check, not a reservation. The login is checked again for each model request. Changing or refreshing credentials stops the job until a new admission. Recall works independently. Use `/memories status` for the latest check in this session. The standalone entrypoint has no quota check.
+The Grok entrypoint ignores in-process children and honors `PI_DISABLE_AUTO_MEMORY=1`. With the Codex accounts extension installed, `codex-auto` selects the first signed-in account that supports all automatic stages and has at least 25% remaining in every reported window. Explicit `openai-codex` and `openai-codex-2` settings still pin their stages. The same rules apply to the session model when a setting is null.
+
+Generation (including `/memories run` and `force`) uses only the verified physical logins, never the chat router’s paid fallback. It checks allowance before admission and each model request. Missing, expired or low quota, or a credential change, blocks further requests until the next eligible job. This is not a reservation against concurrent use. Recall works independently. Use `/memories status` to see the last admission and selected providers. The standalone entrypoint has no quota check.
 
 Eligible Pi sessions from **all projects** can be processed by the selected models, including sessions created before installation. V2 stores a global summary and per-session summaries under `~/.pi/agent/memories_v2/`; it does not import Claude's notes. For V2, dual-write is ignored. Use `/memories off` to stop both generation and recall.
 

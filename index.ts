@@ -113,7 +113,8 @@ export function installMemories(pi: ExtensionAPI, checkQuota?: QuotaCheck) {
           if (mode !== "automatic" || admission !== previous) notify(message);
           return;
         }
-        quotaStatus = 'allowed';
+        const providers = new Set(Array.from(admission.admittedModels?.values() ?? [], model => model.provider));
+        quotaStatus = providers.size ? `allowed (${[...providers].join(', ')})` : 'allowed';
         l = admission;
       }
       const versions: MemoryVersion[] = snapshot.dual_write && activeVersion === 'v1' ? ["v1", "v2"] : [activeVersion];

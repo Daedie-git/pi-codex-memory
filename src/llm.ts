@@ -7,6 +7,7 @@ export type Thinking = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" |
 export type Llm = {
   registry: ExtensionContext["modelRegistry"];
   sessionModel: ExtensionContext["model"];
+  admittedModels?: ReadonlyMap<string | null, MemoryModel>;
   requestKey?: (model: MemoryModel, signal?: AbortSignal) => Promise<string>;
 };
 export type MemoryModel = NonNullable<Llm['sessionModel']>;
@@ -32,7 +33,12 @@ export function schemaPayload(model: MemoryModel, version: "v1" | "v2", payload:
   return model.api==="openai-responses" ? {...body,text:{...(typeof body.text === 'object' && body.text ? body.text : {}),format}} : {...body,response_format:{type:"json_schema",json_schema:{name:format.name,strict:true,schema:format.schema}}};
 }
 
-export function resolveModel(l: Llm, spec: string | null) {
+export function resolveModel(l: Llm, spec: string | null): MemoryModel {
+  if (l.admittedModels) {
+    const model = l.admittedModels.get(spec);
+    if (!model) throw new Error('Memory model was not admitted');
+    return model;
+  }
   if (!spec) { if (!l.sessionModel) throw new Error("no session model"); return l.sessionModel; }
   const [prov, ...rest] = spec.split("/");
   const m = l.registry.find(prov, rest.join("/"));
