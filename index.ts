@@ -1,6 +1,6 @@
 // pi-codex-memory — port of OpenAI Codex memories (pinned commit in vendor/codex/reference.json).
 //
-// Startup pipeline (background, root non-ephemeral sessions, dispatched on the first user turn):
+// Startup pipeline (background, root non-ephemeral sessions, checked on every user turn):
 //   ensure layout → seed ad_hoc extension → prune stale stage-1 rows → Phase 1 → Phase 2
 // Read path: read_path.md + memory_summary.md injected as developer instructions; citations bump usage.
 // Controls: /memories [status|run|force|on|off|generate on|off|use on|off|reset]
@@ -26,16 +26,25 @@ const POLLUTION_DIR = path.join(path.dirname(memoryRootFor('v1')), 'memory-pollu
 // Tools whose output is external context (codex: web search / image gen / MCP mark the thread polluted).
 const EXTERNAL_CONTEXT_TOOLS = /^(web_search|fetch_content|source_check|get_search_content|ctx_fetch_and_index|image_gen|generate_image|mcp$|mcpScript$|mcp__|mcp_)/;
 
+export type QuotaCheck = (llm: Llm, config: MemoriesConfig, signal: AbortSignal) => Promise<Llm | string>;
+
 export default function (pi: ExtensionAPI) {
+  installMemories(pi);
+}
+
+/** Hosts with subscription limits can veto generation without disabling local recall. */
+export function installMemories(pi: ExtensionAPI, checkQuota?: QuotaCheck) {
   const log = (s: string) => { try { fs.appendFileSync(LOG_FILE, `${new Date().toISOString()} ${redact(s)}\n`); } catch {} };
   const stores = new Map<MemoryVersion, MemoryStore>();
   let cfg: MemoriesConfig = loadConfig();
   const activeVersion = cfg.version;
   const MEMORY_ROOT = memoryRootFor(activeVersion), DB_FILE = memoryDbFor(activeVersion);
-  let sessionId = "", sessionFile: string | undefined, isEphemeral = false, dispatched = false;
+  let sessionId = "", sessionFile: string | undefined, isEphemeral = false;
   let running: { ac: AbortController; promise: Promise<void> } | undefined;
-  let llm: Llm | undefined;
-  let startupTimer: ReturnType<typeof setTimeout> | undefined;
+  let pending: { llm: Llm; notify: (message: string) => void } | undefined;
+  let dispatchTimer: ReturnType<typeof setTimeout> | undefined;
+  let quotaStatus = checkQuota ? 'not checked' : 'no host check';
+  const publish = (ctx: ExtensionContext) => ctx.ui?.setStatus?.('codex-memory', cfg.enabled && cfg.use_memories ? 'on' : 'off');
   const openStore = (version: MemoryVersion = activeVersion) => { let store = stores.get(version); if (!store) { store = new MemoryStore(memoryDbFor(version)); stores.set(version, store); } return store; };
   const pollutionFile = (id: string) => path.join(POLLUTION_DIR, createHash('sha256').update(id).digest('hex') + '.json');
   function readPollutionJournal(): string[] {
@@ -61,21 +70,79 @@ export default function (pi: ExtensionAPI) {
     });
   }
 
-  async function pipeline(l: Llm, force: boolean, notify?: (m: string) => void) {
-    if (running) { notify?.("memories: pipeline already running"); return; }
+  // Keep only the newest turn while a manual or automatic run is in flight.
+  function schedulePending() {
+    if (!pending || running || dispatchTimer) return;
+    dispatchTimer = setTimeout(() => {
+      dispatchTimer = undefined;
+      if (!pending || running) return;
+      const { llm, notify } = pending;
+      pending = undefined;
+      pipeline(llm, "automatic", notify).catch(e => {
+        log(`dispatch error: ${e}`);
+        notify("memories: background check failed; see memories.log");
+      });
+    }, 0);
+  }
+
+  function cancelPending() {
+    pending = undefined;
+    clearTimeout(dispatchTimer);
+    dispatchTimer = undefined;
+  }
+
+  async function pipeline(l: Llm, mode: "automatic" | "run" | "force", notify: (m: string) => void) {
+    if (running) { notify("memories: pipeline already running"); return; }
+    const force = mode === "force";
     const ac = new AbortController();
+    // Commands can reload cfg during the quota request. Run only the models admitted here.
+    const snapshot = mode === "automatic" ? loadConfig() : cfg;
+    if (!snapshot.enabled || !cfg.enabled) return;
     const task = (async () => {
-      const versions: MemoryVersion[] = cfg.dual_write ? ["v1", "v2"] : [activeVersion];
+      if (checkQuota) {
+        const previous = quotaStatus;
+        quotaStatus = 'checking';
+        let admission: Llm | string;
+        try { admission = await checkQuota(l, snapshot, ac.signal); }
+        catch { admission = 'quota unavailable'; }
+        if (ac.signal.aborted) { quotaStatus = 'cancelled'; return; }
+        if (typeof admission === 'string') {
+          quotaStatus = admission;
+          const message = `memories: generation skipped (${admission})`;
+          log(message);
+          if (mode !== "automatic" || admission !== previous) notify(message);
+          return;
+        }
+        const providers = new Set(Array.from(admission.admittedModels?.values() ?? [], model => model.provider));
+        quotaStatus = providers.size ? `allowed (${[...providers].join(', ')})` : 'allowed';
+        const { requestKey } = admission;
+        l = !requestKey ? admission : { ...admission, async requestKey(model, signal) {
+          try { return await requestKey(model, signal); }
+          catch (error) {
+            // Cancel the whole job so pending extractions release their claims without spending retries.
+            if (!ac.signal.aborted && !signal?.aborted) {
+              ac.abort();
+              quotaStatus = 'quota or login unavailable';
+              const message = `memories: generation stopped (${quotaStatus})`;
+              log(message);
+              notify(message);
+            }
+            throw error;
+          }
+        }};
+      }
+      const versions: MemoryVersion[] = snapshot.dual_write && activeVersion === 'v1' ? ["v1", "v2"] : [activeVersion];
       const pollutedIds = readPollutionJournal();
       await Promise.allSettled(versions.map(async version => {
       if (ac.signal.aborted) return;
       try {
-        const st = openStore(version), root = memoryRootFor(version), config = { ...cfg, version };
+        const st = openStore(version), root = memoryRootFor(version), config = { ...snapshot, version };
         st.withMutation(() => {
           ensureLayout(root);
           seedExtensionInstructions(root, fs.readFileSync(path.join(PROMPTS, "extensions", "ad_hoc", "instructions.md"), "utf8"));
         });
-        const n = indexSessions(t => st.upsertThread(t));
+        // One SQLite commit per scan, not one synchronous commit per session on every turn.
+        const n = st.withMutation(() => indexSessions(t => st.upsertThread(t)));
         for (const id of pollutedIds) st.setThreadMemoryMode(id, 'polluted');
         st.archiveMissingThreadFiles();
         log(`startup: indexed ${n} session file(s)`);
@@ -83,21 +150,43 @@ export default function (pi: ExtensionAPI) {
         // generate_memories controls newly created thread eligibility, not extraction of older eligible threads.
         const p1 = await phase1.run(st, config, l, sessionId, log, ac.signal);
         if (ac.signal.aborted) return;
-        if (!gitAvailable()) { log("phase2: git not available; consolidation skipped"); notify?.("memories: git not found, consolidation skipped"); return; }
+        if (!gitAvailable()) { log("phase2: git not available; consolidation skipped"); notify("memories: git not found, consolidation skipped"); return; }
         const r = await phase2.run(st, config, l, root, sessionId, log, { force, signal: ac.signal });
+        if (ac.signal.aborted) return;
         log(`pipeline: phase1 claimed=${p1.claimed} out=${p1.withOutput} none=${p1.noOutput} failed=${p1.failed} tokens=${p1.tokens}; phase2=${r}`);
-        if (notify && (p1.claimed || r === "succeeded" || force || r.startsWith("failed"))) notify(`memories: phase1 ${p1.withOutput}/${p1.claimed} extracted, phase2 ${r}`);
-      } catch (e) { log(`pipeline ${version} error: ${(e as Error).stack ?? e}`); notify?.(`memories: pipeline error: ${(e as Error).message}`); }
+        if (p1.claimed || r === "succeeded" || force || r.startsWith("failed")) notify(`memories: phase1 ${p1.withOutput}/${p1.claimed} extracted, phase2 ${r}`);
+      } catch (e) { log(`pipeline ${version} error: ${(e as Error).stack ?? e}`); notify(`memories: pipeline error: ${(e as Error).message}`); }
       }));
     })();
     running = { ac, promise: task };
-    try { await task; } finally { running = undefined; }
+    try { await task; } finally { running = undefined; schedulePending(); }
   }
+
+  // Keep recall out of Pi's persisted prompt sections. A forced systemPrompt on
+  // modern Pi would collapse every historical tool update into the first item.
+  let recall: string | undefined;
+  const activeRecall = () => cfg.enabled && cfg.use_memories ? recall : undefined;
+  const codexRequest = (model: ExtensionContext['model']) => model?.api === 'openai-codex-responses' ||
+    (model?.api === 'pi-virtual' && model.provider === 'codex-auto');
+  pi.on('before_provider_request', ({payload}, ctx) => {
+    const text = activeRecall();
+    if (!text || !codexRequest(ctx.model)) return;
+    if (!payload || typeof payload !== 'object' || !('input' in payload) || !Array.isArray(payload.input)) {
+      ctx.abort();
+      throw new Error('Unexpected Codex memory request shape.');
+    }
+    if (!payload.input.length) return;
+    return {...payload, input: [{role: 'developer', content: text}, ...payload.input]};
+  });
+  pi.events?.on('codex-compaction:recall', query => {
+    const text = activeRecall();
+    if (text && query && typeof query === 'object' && 'accept' in query && typeof query.accept === 'function') query.accept(text);
+  });
 
   // ---------- lifecycle ----------
   pi.on("session_start", async (_e, ctx) => {
-    if (startupTimer) clearTimeout(startupTimer);
-    startupTimer = undefined;
+    recall = undefined;
+    cancelPending();
     running?.ac.abort();
     if (running) await running.promise;
     const removed=migrateLegacyConfig();
@@ -106,30 +195,41 @@ export default function (pi: ExtensionAPI) {
     sessionFile = ctx.sessionManager.getSessionFile?.() ?? undefined;
     isEphemeral = !sessionFile;
     sessionId = ctx.sessionManager.getSessionId?.() ?? "";
-    dispatched = false;
-    llm = snap(ctx);
     registerCurrentThread(ctx);
+    publish(ctx);
   });
 
-  // Codex dispatches after the first user turn with input has started (not at raw session start).
+  // Pi delivers queued user messages without another before_agent_start.
+  pi.on("message_start", ({ message }, ctx) => {
+    if (message.role !== "user" || !cfg.enabled || isEphemeral || isSubagent() || !sessionId) return;
+    const input = message.content;
+    const hasInput = typeof input === "string" ? input.trim() : input.some(p => p.type === "image" || (p.type === "text" && p.text.trim()));
+    if (!hasInput) return;
+    pending = { llm: snap(ctx), notify: m => { try { if (ctx.hasUI) ctx.ui.notify(m, "info"); } catch { /* replaced session */ } } };
+    schedulePending();
+  });
+
   pi.on("before_agent_start", async (event, ctx) => {
-    llm = snap(ctx);
-    const l = llm;
-    if (!dispatched && cfg.enabled && !isEphemeral && !isSubagent() && sessionId) {
-      dispatched = true;
-      startupTimer = setTimeout(() => { startupTimer = undefined; pipeline(l, false, m => { try { if (ctx.hasUI) ctx.ui.notify(m, "info"); } catch {} }).catch(e => log(`dispatch error: ${e}`)); }, 0);
-    }
-    if (!cfg.enabled) return;
-    if (!cfg.use_memories) return;
-    const ins = buildDeveloperInstructions(MEMORY_ROOT, activeVersion);
+    recall = undefined;
+    if (!cfg.enabled || !cfg.use_memories) return;
+    // A validated file can still be rolled back if SQLite rejects COMMIT.
+    // Take the same short writer lock as publication, not a WAL read snapshot.
+    const read = () => buildDeveloperInstructions(MEMORY_ROOT, activeVersion);
+    const ins = activeVersion === 'v2' ? openStore().withMutation(read) : read();
     if (!ins) return;
+    if (codexRequest(ctx.model) && event.systemPromptOptions && 'sections' in event.systemPromptOptions) {
+      recall = ins;
+      return;
+    }
     return { systemPrompt: event.systemPrompt + "\n\n" + ins };
   });
 
-  pi.on("session_shutdown", async () => {
-    if (startupTimer) clearTimeout(startupTimer);
-    startupTimer = undefined;
-    // Default: cancel background work (leases are marked failed and retried on a later startup).
+  pi.on('model_select', () => { recall = undefined; });
+  pi.on("session_shutdown", async (_event, ctx) => {
+    recall = undefined;
+    ctx?.ui?.setStatus?.('codex-memory', undefined);
+    cancelPending();
+    // Default: cancel background work (leases are marked failed and retried on a later turn).
     // PI_CODEX_MEMORY_WAIT_ON_SHUTDOWN=1 lets headless smoke runs drain the pipeline instead.
     if (running && process.env.PI_CODEX_MEMORY_WAIT_ON_SHUTDOWN === "1") { try { await running.promise; } catch {} }
     running?.ac.abort();
@@ -138,7 +238,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   // External context → mark this thread polluted so it is never extracted (codex disable_on_external_context).
-  pi.on("tool_execution_end", async event => {
+  pi.on("tool_execution_end", async (event, ctx) => {
     if (!cfg.enabled || !cfg.disable_on_external_context || !sessionId || isEphemeral) return;
     const name = String(event.toolName ?? "");
     const source = pi.getAllTools?.().find(tool => tool.name === name)?.sourceInfo;
@@ -147,9 +247,12 @@ export default function (pi: ExtensionAPI) {
       try {
         atomicWrite(pollutionFile(sessionId), JSON.stringify(sessionId));
       } catch (e) {
+        cancelPending();
         running?.ac.abort();
         try { saveConfig({ enabled: false }); } catch {}
         cfg.enabled = false;
+        recall = undefined;
+        publish(ctx);
         log(`pollution exclusion persistence failed; extension disabled: ${String(e)}`);
         return;
       }
@@ -190,6 +293,8 @@ export default function (pi: ExtensionAPI) {
       const a = (args ?? "").trim().split(/\s+/);
       const say = (m: string, t: "info" | "warning" | "error" = "info") => { if (ctx.hasUI) ctx.ui.notify(m, t); else console.log(m); };
       cfg = loadConfig();
+      if (!cfg.enabled || !cfg.use_memories) recall = undefined;
+      publish(ctx);
       const l = snap(ctx);
       switch (a[0]) {
         case "readiness": {
@@ -198,20 +303,23 @@ export default function (pi: ExtensionAPI) {
         }
         case "run": case "force": {
           if (!cfg.enabled) return say("memories: feature disabled (set enabled=true in memories.json)", "warning");
-          say("memories: running pipeline…"); await pipeline(l, a[0] === "force", say); return;
+          say("memories: running pipeline…"); await pipeline(l, a[0], say); return;
         }
         case "on": case "off":
           saveConfig({ enabled: a[0] === "on" }); cfg = loadConfig();
           if (!cfg.enabled) {
-            if (startupTimer) clearTimeout(startupTimer);
-            startupTimer = undefined;
+            recall = undefined;
+            cancelPending();
             running?.ac.abort();
             if (running) await running.promise;
           }
+          publish(ctx);
           return say(`memories: ${a[0]} (restart or /reload to apply tool registration)`);
         case "generate": case "use": {
           if (a[1] !== "on" && a[1] !== "off") return say(`usage: /memories ${a[0]} on|off`, "warning");
           saveConfig(a[0] === "generate" ? { generate_memories: a[1] === "on" } : { use_memories: a[1] === "on" }); cfg = loadConfig();
+          publish(ctx);
+          if (!cfg.use_memories) recall = undefined;
           return say(`memories: ${a[0]}_memories=${a[1] === "on"}${a[0] === "generate" ? " (new sessions; use /memories off to stop the pipeline)" : ""}`);
         }
         case "thread": {
@@ -229,8 +337,8 @@ export default function (pi: ExtensionAPI) {
         case "reset": {
           const ok = ctx.hasUI ? await ctx.ui.confirm("Reset memories?", `Delete both V1 and V2 memory files and databases under ${path.dirname(MEMORY_ROOT)}?`) : false;
           if (!ok) return say("memories: reset cancelled");
-          if (startupTimer) clearTimeout(startupTimer);
-          startupTimer = undefined;
+          recall = undefined;
+          cancelPending();
           running?.ac.abort();
           if (running) await running.promise;
           try {
@@ -248,6 +356,7 @@ export default function (pi: ExtensionAPI) {
           const sumInfo = fs.existsSync(sum) ? `${fs.statSync(sum).size} bytes` : "none";
           say([
             `memories: enabled=${cfg.enabled} generate=${cfg.generate_memories} use=${cfg.use_memories} tools=${cfg.dedicated_tools}`,
+            `version=${activeVersion}  generation quota: ${quotaStatus}`,
             `root=${MEMORY_ROOT}  db=${DB_FILE}  config=${CONFIG_FILE}`,
             `stage1 rows=${st.stage1Count()}  summary=${sumInfo}  thread=${sessionId ? st.threadMemoryMode(sessionId) ?? "not indexed yet" : "ephemeral"}`,
             `phase2: ${p2 ? `${p2.status}${p2.last_error ? ` (${p2.last_error})` : ""} finished=${p2.finished_at ? new Date(p2.finished_at * 1000).toLocaleString() : "never"}` : "never run"}${running ? "  [pipeline running]" : ""}`,

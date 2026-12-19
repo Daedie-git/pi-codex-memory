@@ -1,4 +1,4 @@
-import type { Llm, MemoryModel, CompletionContext, CompletionOptions, Completion } from "./llm.ts";
+import { requestCompletion, type Llm, type MemoryModel, type CompletionContext, type CompletionOptions, type Completion } from "./llm.ts";
 import type { ModelRuntime, ToolDefinition } from '@earendil-works/pi-coding-agent';
 import type { MemoriesConfig } from "./config.ts";
 import { RootJail, consolidationTools } from "./agent-tools.ts";
@@ -36,7 +36,7 @@ export async function runPiConsolidationSession(llm: Llm, model: MemoryModel, cf
   const runtime=registryRuntime(llm,model,async(m,context,options)=>{
     if(signal.aborted)throw new Error("aborted");
     guarded(()=>{});
-    const response=await llm.registry.complete(m,context,{...options,reasoningEffort:cfg.consolidation_thinking==="off"?undefined:cfg.consolidation_thinking,signal:options?.signal?AbortSignal.any([signal,options.signal]):signal});
+    const response=await requestCompletion(llm,m,context,{...options,reasoningEffort:cfg.consolidation_thinking==="off"?undefined:cfg.consolidation_thinking,signal:options?.signal?AbortSignal.any([signal,options.signal]):signal});
     const u = response.usage; usage.requests++; usage.input += u?.input ?? 0; usage.output += u?.output ?? 0; usage.cacheRead += u?.cacheRead ?? 0; usage.totalTokens += u?.totalTokens ?? ((u?.input ?? 0) + (u?.output ?? 0));
     // SDK expects complete pi message metadata; provider responses already contain it.
     return {...response, api:response.api ?? m.api, provider:response.provider ?? m.provider, model:response.model ?? m.id, timestamp:response.timestamp ?? Date.now(),

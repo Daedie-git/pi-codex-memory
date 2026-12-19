@@ -4,7 +4,30 @@
 
 A standalone pi extension porting the memory behavior of [OpenAI Codex](https://github.com/openai/codex/tree/5bf132cd527311eb61bbec46562e3890eb49df80/codex-rs/memories), pinned to commit `5bf132cd527311eb61bbec46562e3890eb49df80`. Uses pi sessions, model registry and authentication; no Codex installation or account is required. Host differences and verification: [CODEX_PARITY.md](CODEX_PARITY.md).
 
-## Installation
+## Grok integration (this fork)
+
+Keep this checkout next to `grok-style-pi` with `fetchMemoryQuota` support. Add the absolute path to this checkout's `grok.ts` to Pi's user `extensions`, **instead of** loading the npm package or `index.ts`. Set `"claudeMemory": false` in `~/.pi/agent/grok-style.json` to disable Claude recall without deleting its notes. Set `~/.pi/agent/memories.json` before `/reload`, for example:
+
+```json
+{
+  "version": "v2",
+  "dual_write": false,
+  "extract_model": "codex-auto/gpt-6-luna",
+  "extract_thinking": "low",
+  "consolidation_model": "codex-auto/gpt-6.1-terra",
+  "consolidation_thinking": "medium"
+}
+```
+
+This example matches Codex's extraction and consolidation models without changing the chat model. Both use the same physical subscription.
+
+The Grok entrypoint ignores in-process children and honors `PI_DISABLE_AUTO_MEMORY=1`. With the Codex accounts extension installed, `codex-auto` selects the first signed-in account that supports all automatic stages and has at least 25% remaining in every reported window. Explicit `openai-codex` and `openai-codex-2` settings still pin their stages. If only one stage is automatic, it follows the other stage’s pinned account. The same rules apply to the session model when a setting is null.
+
+Generation (including `/memories run` and `force`) uses only the verified physical logins, never the chat router’s paid fallback. It checks allowance before admission and each model request. Missing, expired or low quota, or a credential change, blocks further requests until the next eligible job. This is not a reservation against concurrent use. Recall works independently. Use `/memories status` to see the last admission and selected providers. The standalone entrypoint has no quota check.
+
+Eligible Pi sessions from **all projects** can be processed by the selected models, including sessions created before installation. V2 stores a global summary and per-session summaries under `~/.pi/agent/memories_v2/`; it does not import Claude's notes. For V2, dual-write is ignored. Use `/memories off` to stop both generation and recall.
+
+## Standalone installation (upstream)
 
 Requires Node >=22.13, pi >=0.85.1 and Git.
 
@@ -26,12 +49,13 @@ Reload pi after updating. For local development, install a checkout with `pi ins
 
 ## Behavior
 
-- An eligible persistent root session dispatches the background pipeline on its first user turn. Ephemeral and subagent sessions are excluded.
+- Each user message with text or images delivered in a persistent root session schedules a background check, including queued follow-ups and steering. Turns arriving during a run share one follow-up check. Ephemeral sessions, subagents and custom message triggers do not schedule checks. A successful consolidation still starts a six-hour cooldown.
 - Phase 1 selects recent idle interactive sessions, claims SQLite jobs, sanitizes the active branch, requests structured extraction, and stores the validated result. Leases, bounded concurrency and retry backoff prevent duplicate work.
 - Phase 2 claims one global job per memory version, selects evidence by usage/recency, synchronizes rollout summaries and V1 raw memories, prunes resources, and computes a Git workspace diff. No changes plus valid artifacts means no consolidation model call.
 - When changes exist, an isolated pi SDK agent session consolidates memory through jailed file tools. General extensions, ambient project instructions, shell/network tools and recursive delegation are not loaded. SDK compaction and cancellation use the same pi model/auth route. This is tool-level containment, not Codex's OS sandbox.
+- V2 consolidation works on a private copy. Only a completed, validated summary replaces the published file. Rejected drafts leave the previous summary available. Recall skips malformed V2 files, including those at or above 10,000 UTF-8 bytes, instead of injecting a truncated version.
 - The read path injects upstream instructions and the bounded memory summary. Citation rollout IDs update usage counts. Dedicated retrieval/note tools are optional and follow the pinned contracts.
-- V1 and V2 keep separate roots/databases. Dual-write dispatches both pipelines independently. Readiness reports the V2 threshold and summary validity; it does not change the active version.
+- V1 and V2 keep separate roots/databases. Only V1 can dispatch both pipelines via dual-write. Readiness reports the V2 threshold and summary validity; it does not change the active version.
 
 There is no separate efficient profile, FTS/vector index, QMD model, semantic retrieval, custom core snapshot or daily delta-distillation budget.
 
@@ -63,10 +87,10 @@ Saved in `~/.pi/agent/memories.json`:
 
 ### Reducing background token cost
 
-Stage 1 re-reads whole rollouts, and on real sessions roughly 70% of a rollout is tool output (file reads, command stdout). Two levers, both dependency-free:
+Stage 1 reads a bounded header and the newest 8 MiB of each JSONL file (plus a boundary byte), following the active branch backwards. Records over 1 MiB contribute only recognizable Pi ancestry links, not payloads. Missing links stop traversal; other branches and oversized rows count against the scan budget. Two levers, both dependency-free:
 
 1. **Cheaper model** — `extract_model` / `consolidation_model` (above). This is by far the largest saving.
-2. **`tool_result_token_budget`** (host addition, not in Codex; default `1000`, `0` disables) — before extraction each tool result is capped to this many tokens with head+tail retained (errors keep 3x), runs of identical lines are folded to `[… same line ×N]`, and a repeated identical result becomes `[identical to tool result #N: <first line>]` (tool rows are numbered `[tool name #N]`). User and assistant text is never altered, so the extractor sees the whole conversation instead of losing its tail to one large file dump.
+2. **`tool_result_token_budget`** (host addition, not in Codex; default `1000`, `0` disables) — before extraction each tool result is capped to this many tokens with head+tail retained (errors keep 3x), runs of identical lines are folded to `[… same line ×N]`, and a repeated identical result becomes `[identical to tool result #N: <first line>]` (tool rows are numbered `[tool name #N]`). This tool-specific budget does not trim user or assistant text. The session, record and model input limits still apply.
 
 Measure on your own sessions without any model calls:
 
@@ -116,9 +140,9 @@ Models accept `provider/model-id`. By default, both stages use the current pi se
 
 Set either field back to `null` to use the current session model for that stage. Existing explicit settings remain unchanged when upgrading. Model choice is a pi host adaptation; the pinned Codex memory processing rules remain unchanged.
 
-Verified OpenAI Responses and Chat Completions requests carry the upstream strict JSON Schema. Other providers use local schema validation and are reported as compatibility mode. All outputs are locally validated. Consolidation finishes on a normal SDK assistant stop plus artifact validation; there is no custom completion tool or turn cap. No Codex account quota API is implemented.
+Verified OpenAI Responses and Chat Completions requests carry the upstream strict JSON Schema. Other providers use local schema validation and are reported as compatibility mode. All outputs are locally validated. Consolidation finishes on a normal SDK assistant stop plus artifact validation; there is no custom completion tool or turn cap. Only the Grok entrypoint checks account quota.
 
-`generate_memories: false` excludes new sessions; older eligible sessions can still be processed, as upstream does. `use_memories: false` disables summary injection and tool execution. `enabled: false` disables and cancels this process's pipeline. Version and tool registration changes require reload.
+`generate_memories: false` excludes new sessions; older eligible sessions can still be processed, as upstream does. `use_memories: false` disables summary injection and tool execution. On Pi with structured prompt sections, Codex receives recall as a request-only developer message instead of a forced prompt, so tool changes stay in historical order. A compatible native compaction extension also sends that recall to Codex for compaction. Recall is not written as a local prompt section; the provider's opaque checkpoint may reflect it. `enabled: false` disables and cancels this process's pipeline. Version and tool registration changes require reload.
 
 ## Commands and tools
 

@@ -5,14 +5,21 @@ import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 import { SUMMARY_TOKEN_LIMIT } from "./config.ts";
 import { RootJail } from "./agent-tools.ts";
+import { readV2Summary } from "./storage.ts";
 import { truncateTokens as truncateToTokens } from "./codex-truncate.ts";
 import { listMemories, readMemory, searchMemories } from "./memory-backend.ts";
 
 const PROMPTS = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "prompts");
 export function buildDeveloperInstructions(root: string, version: "v1" | "v2" = "v1"): string | undefined {
   let summary: string;
-  try { summary = fs.readFileSync(new RootJail(root).resolve("memory_summary.md"), "utf8").trim(); } catch { return undefined; }
-  summary = truncateToTokens(summary, SUMMARY_TOKEN_LIMIT);
+  if (version === 'v2') {
+    if (!fs.existsSync(path.join(root, 'memory_summary.md'))) return undefined;
+    try { summary = readV2Summary(root).trim(); }
+    catch (e) { console.warn(`memories: skipping invalid V2 summary: ${(e as Error).message}`); return undefined; }
+  } else {
+    try { summary = fs.readFileSync(new RootJail(root).resolve("memory_summary.md"), "utf8").trim(); } catch { return undefined; }
+    summary = truncateToTokens(summary, SUMMARY_TOKEN_LIMIT);
+  }
   if (!summary) return undefined;
   return fs.readFileSync(path.join(PROMPTS, version === "v2" ? "read_path_v2.md" : "read_path.md"), "utf8")
     .replace(/\{\{\s*base_path\s*\}\}/g, () => root)

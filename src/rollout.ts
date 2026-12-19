@@ -26,17 +26,39 @@ export function listSessionFiles(): { file: string; mtimeMs: number }[] {
   return out;
 }
 
-/** Read only the header line: cheap enough to run for every session at startup. */
+const MAX_RECORD_BYTES = 1024 * 1024;
+const MAX_HISTORY_BYTES = 8 * MAX_RECORD_BYTES;
+
+// Read from the same descriptor as the history. Grow only for unusual headers so
+// the common case (indexing many files at startup) still takes one small read.
+function readHeader(fd: number): { id: string; cwd: string; parentSession?: string; end: number } {
+  let buf = Buffer.allocUnsafe(8192), used = 0;
+  for (;;) {
+    if (used === buf.length) {
+      const larger = Buffer.allocUnsafe(MAX_RECORD_BYTES + 1);
+      buf.copy(larger);
+      buf = larger;
+    }
+    const n = fs.readSync(fd, buf, used, buf.length - used, used);
+    const lf = buf.subarray(0, used + n).indexOf(10, used);
+    used += n;
+    if (lf < 0 && used > MAX_RECORD_BYTES) break;
+    if (lf < 0 && n) continue;
+    let h;
+    try { h = JSON.parse(buf.toString("utf8", 0, lf < 0 ? used : lf)); }
+    catch { break; }
+    if (h?.type !== "session" || typeof h.id !== "string" || !h.id) break;
+    return { id: h.id, cwd: String(h.cwd ?? ""), parentSession: h.parentSession, end: lf < 0 ? used : lf + 1 };
+  }
+  throw new Error("invalid or oversized session header");
+}
+
 export function readSessionHeader(file: string, mtimeMs: number): SessionMeta | null {
   let fd: number | undefined;
   try {
     fd = fs.openSync(file, "r");
-    const buf = Buffer.alloc(8192);
-    const n = fs.readSync(fd, buf, 0, buf.length, 0);
-    const line = buf.toString("utf8", 0, n).split("\n", 1)[0];
-    const h = JSON.parse(line);
-    if (h?.type !== "session" || typeof h.id !== "string") return null;
-    return { id: h.id, cwd: String(h.cwd ?? ""), file, mtimeMs, parentSession: h.parentSession };
+    const { id, cwd, parentSession } = readHeader(fd);
+    return { id, cwd, file, mtimeMs, parentSession };
   } catch { return null; }
   finally { if (fd !== undefined) fs.closeSync(fd); }
 }
@@ -79,38 +101,131 @@ function textOf(content: unknown, opts: { toolCalls: boolean; user?: boolean }):
   return parts.join("\n");
 }
 
-/**
- * Walk the active branch of a pi session file (entries form a tree via parentId; the last entry's
- * ancestor chain is the branch the user ended on) and render it as memory-relevant text.
- */
 export type Evidence = { id:string; parentId:string|null; branchHead:string|null; role:string; source:string; phase:string|null; message:any };
-export function normalizeSession(file: string): {id:string;cwd:string;evidence:Evidence[]} {
-  const raw = fs.readFileSync(file, "utf8");
-  let id = "", cwd = "";
-  const byId = new Map<string, any>();
-  let last: any = null;
-  for (const line of raw.split("\n")) {
-    if (!line.trim()) continue;
-    let e: any; try { e = JSON.parse(line); } catch { continue; }
-    if (!e || typeof e !== 'object' || Array.isArray(e)) continue;
-    if (e.type === "session") { id = e.id ?? ""; cwd = e.cwd ?? ""; continue; }
-    if (typeof e.id !== "string") continue;
-    byId.set(e.id, e); last = e;
-  }
-  // Active branch = chain from last entry to root.
-  const branch: any[] = [], seen = new Set<string>();
-  for (let cur = last; cur; cur = cur.parentId ? byId.get(cur.parentId) : null) {
-    if (seen.has(cur.id)) throw new Error("cyclic session branch");
-    seen.add(cur.id); branch.push(cur);
-  }
-  branch.reverse();
 
-  const evidence:Evidence[]=branch.filter(e=>e.type==="message"&&e.message).map(e=>({
-    id:e.id,parentId:e.parentId??null,branchHead:last?.id??null,role:e.message.role,
-    source:typeof e.message.source==="string"?e.message.source:typeof e.source==="string"?e.source:"unknown",
-    phase:typeof e.message.phase==="string"?e.message.phase:null,message:e.message,
-  }));
-  return {id,cwd,evidence};
+// Pi puts custom data and custom_message content *before* the tree links.
+// Scan delimiters without decoding the payload; only inspect short top-level
+// fields. An unfinished outer object at EOF is a torn append, not a new leaf.
+function oversizedLink(line: Buffer) {
+  const link: Record<string, string | null> = {};
+  let depth = 0, quoted = false, start = 0;
+  for (let i = 0; i < line.length; i++) {
+    const byte = line[i];
+    if (quoted && byte === 92) { i++; continue; } // escaped byte
+    if (byte === 34) quoted = !quoted;
+    if (quoted) continue;
+    if (byte === 123 || byte === 91) { // { or [
+      if (depth++ === 0) {
+        if (byte !== 123 || start) return null;
+        start = i + 1;
+      }
+      continue;
+    }
+    if (depth === 1 && (byte === 44 || byte === 125)) { // , or }
+      if (i - start <= 1024) {
+        const field = /^\s*"(type|id|parentId)"\s*:\s*(?:"([\w-]+)"|null)\s*$/.exec(line.toString("utf8", start, i));
+        if (field) {
+          if (field[1] in link) return null;
+          link[field[1]] = field[2] ?? null;
+        }
+      }
+      start = i + 1;
+    }
+    if (byte === 125 || byte === 93) { // } or ]
+      if (--depth < 0 || (depth === 0 && byte !== 125)) return null;
+    } else if (depth === 0 && byte !== 32 && byte !== 9 && byte !== 13) return null;
+  }
+  if (depth > 0) return undefined;
+  return link.type && link.id && "parentId" in link ? link : null;
+}
+
+// Known non-message entries can legitimately form a branch without evidence.
+// A future entry type can still supply an explicit link, but not prove emptiness.
+const METADATA_TYPES = new Set([
+  "custom", "custom_message", "model_change", "thinking_level_change", "compaction",
+  "branch_summary", "label", "session_info", "usage", "context_edit",
+]);
+
+// Bound physical scanning too: unrelated branches and oversized rows count
+// against the raw tail window. One lookbehind byte identifies a clean boundary.
+function readBranch(fd: number, headerEnd: number) {
+  const size = fs.fstatSync(fd).size;
+  const start = Math.max(headerEnd, size - MAX_HISTORY_BYTES - 1);
+  const tail = Buffer.allocUnsafe(size - start);
+  for (let offset = 0; offset < tail.length;) {
+    const n = fs.readSync(fd, tail, offset, tail.length - offset, start + offset);
+    if (!n) throw new Error("session truncated during read");
+    offset += n;
+  }
+
+  // Parents precede children in Pi JSONL. Walk backwards, retaining only
+  // confirmed ancestors. A missing link leaves the verified suffix intact.
+  const evidence: Evidence[] = [], seen = new Set<string>();
+  let head: string | null = null, wanted: string | null = null;
+  let incomplete = false;
+  for (let end = tail.length; end > 0;) {
+    const lf = tail.lastIndexOf(10, end - 1);
+    if (lf < 0 && tail.length > MAX_HISTORY_BYTES) { incomplete = true; break; }
+    const unterminated = end === tail.length;
+    const line = tail.subarray(lf + 1, end);
+    end = lf;
+    if (!line.length || (line.length === 1 && line[0] === 13)) continue;
+    let entry: any;
+    if (line.length > MAX_RECORD_BYTES) {
+      entry = oversizedLink(line);
+      if (unterminated && entry === undefined) { incomplete = true; continue; }
+    } else {
+      const text = line.toString("utf8");
+      if (!text.trim()) continue;
+      try { entry = JSON.parse(text); }
+      catch {
+        if (head) continue;
+        incomplete = true;
+        if (unterminated && text.trimStart().startsWith("{")) continue; // interrupted append
+        break;
+      }
+    }
+    if (head && entry?.id !== wanted) continue;
+    if (typeof entry?.id !== "string" || !entry.id || typeof entry.type !== "string" || !entry.type || entry.type === "session"
+      || (entry.parentId !== null && (typeof entry.parentId !== "string" || !entry.parentId))) {
+      incomplete = true;
+      break;
+    }
+    if (line.length > MAX_RECORD_BYTES) incomplete = true;
+    head ??= entry.id;
+    seen.add(entry.id);
+    wanted = entry.parentId;
+    if (wanted && seen.has(wanted)) throw new Error("cyclic session branch");
+    if (entry.type === "message" && typeof entry.message?.role === "string") {
+      const message = entry.message;
+      evidence.push({
+        id: entry.id, parentId: wanted, branchHead: head, role: message.role,
+        source: typeof message.source === "string" ? message.source : typeof entry.source === "string" ? entry.source : "unknown",
+        phase: typeof message.phase === "string" ? message.phase : null, message,
+      });
+    } else if (!METADATA_TYPES.has(entry.type)) incomplete = true;
+    if (!wanted) break;
+  }
+  return { evidence: evidence.reverse(), incomplete: incomplete || wanted !== null };
+}
+
+// Do not let an unreadable history become a successful no-output extraction:
+// that would remove a previously stored summary.
+const UNAVAILABLE = "session history unavailable: scan limit, oversized record or broken branch";
+
+function readSession(file: string) {
+  const fd = fs.openSync(file, "r");
+  try {
+    const { id, cwd, end } = readHeader(fd);
+    const { evidence, incomplete } = readBranch(fd, end);
+    if (incomplete && !evidence.length) throw new Error(UNAVAILABLE);
+    return { id, cwd, evidence, incomplete };
+  } finally { fs.closeSync(fd); }
+}
+
+export function normalizeSession(file: string): {id:string;cwd:string;evidence:Evidence[]} {
+  const { id, cwd, evidence } = readSession(file);
+  return { id, cwd, evidence };
 }
 
 // Host addition (not upstream): shrink tool results before stage-1 extraction. Tool output is ~70% of a
@@ -143,7 +258,7 @@ export function compactToolResult(text: string, budget: number, isError: boolean
 }
 
 export function renderSession(file: string, toolResultTokenBudget = 0): { id: string; cwd: string; text: string; rows: string[]; evidence:Evidence[] } {
-  const {id,cwd,evidence}=normalizeSession(file);
+  const { id, cwd, evidence, incomplete } = readSession(file);
 
   const out: string[] = [], rows: string[] = [];
   const questions=new Map<string,string>();
@@ -183,6 +298,7 @@ export function renderSession(file: string, toolResultTokenBudget = 0): { id: st
       if(human){rows.push(`[human user]\nAssistant question: ${questions.get(m.toolCallId)}\nHuman reply: ${t}`);questions.delete(m.toolCallId);}else rows.push(row);
     }
   }
+  if (incomplete && !rows.length) throw new Error(UNAVAILABLE);
   return { id, cwd, text: redact(out.join("\n\n")), rows: rows.map(redact), evidence };
 }
 

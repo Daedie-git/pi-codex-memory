@@ -141,17 +141,27 @@ export function rebuildRawMemoriesFile(root: string, memories: Stage1Output[]) {
 }
 
 // Pinned workspace.rs::is_valid_v2_summary, also used by local readiness status.
+const V2_SUMMARY_BYTE_LIMIT = 10_000; // exclusive
 export function isValidV2Summary(content: string): boolean {
   const lines = content.split(/\r?\n/);
-  return lines[0] === "v1" && Buffer.byteLength(content) < 10000
+  return lines[0] === "v1" && Buffer.byteLength(content) < V2_SUMMARY_BYTE_LIMIT
     && ["## User Profile", "## User preferences", "## General Tips", "## What's in Memory"].every(h => lines.some(line => line.trim() === h));
+}
+
+// Validate the exact bytes that will be used. Trimming or truncating first can
+// turn an invalid draft into a superficially valid but incomplete summary.
+export function readV2Summary(root: string): string {
+  const file = new RootJail(root).resolve('memory_summary.md');
+  const content = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(readBounded(file, V2_SUMMARY_BYTE_LIMIT - 1));
+  if (!isValidV2Summary(content)) throw new Error('invalid V2 summary');
+  return content;
 }
 
 /** Local equivalent of app-server memory/status. No server or automatic version switch. */
 export function memoryReadiness(root: string, consolidatedThreads: number, minimum = 20) {
   if (!Number.isSafeInteger(minimum) || minimum < 1 || minimum > 4096) throw new Error("minConsolidatedThreads must be between 1 and 4096");
   let valid = false;
-  try { valid = isValidV2Summary(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(fs.readFileSync(new RootJail(root).resolve("memory_summary.md")))); } catch { /* Missing or unsafe summary is not ready. */ }
+  try { readV2Summary(root); valid = true; } catch { /* Missing, invalid or unsafe summary is not ready. */ }
   return { v2_consolidated_threads: consolidatedThreads, v2_ready: consolidatedThreads >= minimum && valid };
 }
 
@@ -163,8 +173,8 @@ export function validateConsolidationArtifacts(root: string, version: "v1" | "v2
   if (version === "v1" && (!fs.existsSync(mem) || !fs.lstatSync(new RootJail(root).resolve("MEMORY.md")).isFile())) throw new Error(`consolidated memory artifact missing: ${mem}`);
   const sum = path.join(root, "memory_summary.md");
   if (!fs.existsSync(sum)) throw new Error(`memory summary artifact missing: ${sum}`);
+  if (version === "v2") { readV2Summary(root); return; }
   const content = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(readBounded(new RootJail(root).resolve('memory_summary.md')));
-  if (version === "v2" && !isValidV2Summary(content)) throw new Error("invalid V2 summary");
   const first = content.split(/\r?\n/, 1)[0];
   if (first !== "v1") throw new Error(`memory summary artifact does not start with v1: ${sum}`);
 }

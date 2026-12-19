@@ -343,8 +343,9 @@ INSERT OR IGNORE INTO consolidation_progress(singleton) VALUES(1);
     return this.db.prepare(`UPDATE jobs SET lease_until=? WHERE kind=? AND job_key=? AND status='running' AND ownership_token=?`).run(now() + leaseSeconds, JOB_PHASE2, PHASE2_KEY, token).changes > 0;
   }
 
-  markGlobalPhase2JobSucceeded(token: string, completedWatermark: number, selected: Stage1Output[]): boolean {
+  markGlobalPhase2JobSucceeded(token: string, completedWatermark: number, selected: Stage1Output[], publish?: () => (() => void) | undefined): boolean {
     const t = now();
+    let undo: (() => void) | undefined;
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const ch = this.db.prepare(`UPDATE jobs SET status='done', finished_at=?, lease_until=NULL, retry_at=NULL, last_error=NULL, retry_remaining=?, last_success_watermark=?
@@ -354,9 +355,18 @@ INSERT OR IGNORE INTO consolidation_progress(singleton) VALUES(1);
       const st = this.db.prepare(`UPDATE stage1_outputs SET selected_for_phase2=1, selected_for_phase2_source_updated_at=? WHERE thread_id=? AND source_updated_at=?`);
       for (const o of selected) st.run(o.sourceUpdatedAt, o.threadId, o.sourceUpdatedAt);
       this.db.prepare(`UPDATE consolidation_progress SET max_thread_count=MAX(max_thread_count, ?)`).run(selected.length);
+      // Publish only after the ownership check and all database updates succeed,
+      // while the same transaction still excludes another worker or a reset.
+      undo = publish?.();
       this.db.exec("COMMIT");
       return true;
-    } catch (e) { this.db.exec("ROLLBACK"); throw e; }
+    } catch (e) {
+      // A deferred constraint or I/O error can still reject COMMIT. Restore
+      // the prior files before releasing the SQLite writer lock.
+      // Older supported Node releases do not expose isTransaction.
+      try { undo?.(); } finally { if (this.db.isTransaction !== false) this.db.exec('ROLLBACK'); }
+      throw e;
+    }
   }
 
   /** Clean workspace path: mark success but keep the previous selection snapshot untouched (Codex PR #19812). */
